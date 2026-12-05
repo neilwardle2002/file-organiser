@@ -1,0 +1,6 @@
+# Test data — sample files created locally for testing only,
+# never part of the deliverable and never pushed anywhere.
+test-data/
+__pycache__/
+*.pyc
+.organiser-tags.json

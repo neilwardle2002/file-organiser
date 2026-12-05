@@ -1,0 +1,7 @@
+# file-organiser has no required dependencies — Python 3.9+ standard
+# library only.
+#
+# Pillow is OPTIONAL: if installed, EXIF dates are read with Pillow.
+# Without it, the built-in JPEG EXIF reader in organiser.py is used,
+# and photos fall back to filename dates and then modified dates.
+Pillow>=10.0  # optional
