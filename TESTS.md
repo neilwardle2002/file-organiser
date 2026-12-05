@@ -237,3 +237,51 @@ is still at that path.
   was tested headless — see section 10 above.
 - The tool works on local folders only. It does not connect
   to Google Drive or Google Photos.
+
+## 11. GitHub Actions workflow (build-exe.yml) — PASS (validated, not run)
+
+Tested 2026-12-05. The workflow was **not** run here: it
+targets `windows-latest`, and PyInstaller run on Linux cannot
+produce a Windows `.exe`, so running it locally would not
+test the real build. What was checked instead:
+
+```bash
+python3 -c "import yaml; d = yaml.safe_load(open('.github/workflows/build-exe.yml')); print(d['name'], d['on'], d['jobs']['build']['runs-on'])"
+python3 -m py_compile gui.py organiser.py   # OK — the entry points the workflow builds
+```
+
+- The YAML parses cleanly with `yaml.safe_load`.
+- Workflow name is "Build Windows exe"; triggers are push to
+  `main`, push of tags matching `v*`, and pull requests to
+  `main`.
+- Job runs on `windows-latest`, sets up Python 3.12
+  (`actions/setup-python@v5`), installs PyInstaller, then
+  installs `requirements.txt` (Pillow, optional) in a step
+  with `continue-on-error: true`, so a Pillow install failure
+  does not fail the build.
+- PyInstaller commands are the documented syntax:
+  `pyinstaller --onefile --windowed --clean --noconfirm --name FileOrganiser gui.py`
+  and `pyinstaller --onefile --clean --noconfirm --name organiser organiser.py`.
+  Both entry points exist and compile; `gui.py` imports
+  `organiser.py` from the same folder, so PyInstaller will
+  bundle it with the GUI exe.
+- Artifact upload uses `actions/upload-artifact@v4`,
+  `dist/FileOrganiser.exe` and `dist/organiser.exe`,
+  `retention-days: 30`.
+- Release step uses `softprops/action-gh-release@v2`, gated
+  on `startsWith(github.ref, 'refs/tags/v')`, with
+  `files:` listing both exes, `fail_on_unmatched_files: true`
+  and `generate_release_notes: true`. The workflow sets
+  `permissions: contents: write`, which that action needs
+  to create a release and upload assets. The `files` input
+  is the documented newline-delimited list of asset globs.
+- README.md gained a "Download the Windows .exe" section
+  explaining the Releases page, the Actions artifact, and
+  how to trigger a release build with `git tag v1.0.0` /
+  `git push origin v1.0.0`.
+
+Limitations: the workflow has not been executed end-to-end
+until it is pushed and a run happens on GitHub. The first
+run on `main` (or a tag push) is the real test — check the
+Actions tab for a green run and that both `.exe` files
+appear as artifacts / release assets.

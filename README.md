@@ -90,6 +90,48 @@ wrong, just close the window — nothing has moved.
 On a computer with no display (e.g. a server over SSH), the
 window cannot open; use the command-line tool instead.
 
+## Download the Windows .exe
+
+You do not need Python installed to run the Windows version —
+the `.exe` files are built with PyInstaller and include
+everything they need.
+
+- **Released version (recommended):** go to the repository's
+  **Releases** page and download `FileOrganiser.exe` (the GUI)
+  and/or `organiser.exe` (the command-line tool) from the
+  latest release. Double-click `FileOrganiser.exe` to open
+  the window; run `organiser.exe` from a terminal for the
+  command-line tool.
+- **Development build:** on the repository's **Actions** tab,
+  open the latest "Build Windows exe" run and download the
+  `FileOrganiser-windows` artifact. It contains the same two
+  `.exe` files, built from the latest code on `main`, and is
+  kept for 30 days.
+
+The `.exe` files are built automatically by GitHub Actions
+(see `.github/workflows/build-exe.yml`) on every push to
+`main`, every pull request to `main`, and every tag matching
+`v*`.
+
+### Making a release build
+
+To make a new release with the `.exe` files attached:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Pushing the tag starts the workflow, which builds both `.exe`
+files and attaches them to the GitHub Release for that tag.
+Use a new tag each time, e.g. `v1.0.1`, `v1.1.0`.
+
+Windows may show a SmartScreen warning the first time you run
+an `.exe` downloaded from the internet — that is normal for a
+newly built, unsigned program. Click "More info" then "Run
+anyway" if you trust the download (it came from your own
+repository's Releases page).
+
 ## Examples
 
 All examples use a test folder. Try them on a **copy** of your
