@@ -169,6 +169,51 @@ python3 -c "… block PIL imports …; import organiser; print(organiser.photo_d
 3. Stdlib EXIF reader missed DateTimeOriginal stored directly
    in IFD0 — fixed to check IFD0 and the Exif sub-IFD.
 
+## 10. GUI (gui.py) — PASS (logic), window not opened
+
+Tested 2026-12-05, same environment. No display was available
+(`$DISPLAY` unset), so the window itself could not be opened
+here — `tk.Tk()` raises `TclError: no display name`, as
+expected on a headless machine. Everything except actually
+opening the window was tested, on a fresh copy
+`test-data/gui-test/` of the sample data (removed afterwards).
+
+```bash
+python3 -m py_compile gui.py organiser.py   # OK
+python3 -c "import gui"                     # OK, no window launched
+```
+
+The GUI's functions in `gui.py` (`preview_organise`,
+`apply_organise`, `preview_duplicates`, `apply_duplicates`,
+`search_files`, `report_folder`, `tag_file`, `find_tag`,
+`validate_folder`) all call `organiser.py` via `run_cli()` and
+were tested on `test-data/gui-test/`:
+
+- Organise preview: 14 planned moves, "Dry-run only", and
+  no `Photos/` folder was created — preview moved nothing.
+- Duplicates preview: 2 groups, 45 B extra, no `_duplicates/`
+  folder created — preview moved nothing.
+- Search `--name swan`: 2 matches; `--ext .jpg`: 5 matches;
+  `--name nomatch`: "No files matched."
+- Report: 14 files, 2 duplicate groups.
+- Tag add (`lake`, `shrewsbury` on the swan photo) then
+  `find lake`: 1 file, tags stored in the folder's
+  `.organiser-tags.json`.
+- Apply organise: "Moved 14 file(s), skipped 0" —
+  `Photos/2021/05/exif-photo.jpg` and
+  `Photos/2020/12/2020-12-29-swan.jpg` in place.
+- Apply duplicates: "Moved 2 extra copy/copies" to
+  `_duplicates/` (`hello-copy.txt`, `swan-copy.jpg`).
+  Nothing was deleted.
+- `validate_folder("")` and `validate_folder("/does/not/exist")`
+  return an error message; a real folder returns None.
+
+Known GUI limitation found in testing: after Apply moves a
+file, `find tag` still lists the file under its *old* path —
+tags are keyed by absolute path (the same limitation as the
+CLI, noted below), and `find` does not check whether the file
+is still at that path.
+
 ## Limitations
 
 - EXIF reading covers JPEG/TIFF-style EXIF (via Pillow, or the
@@ -183,5 +228,12 @@ python3 -c "… block PIL imports …; import organiser; print(organiser.photo_d
   not its taken date.
 - Tags are stored by absolute file path, so a tags store does
   not survive moving the whole folder to a different location.
+  `tag find` also lists a stored path even if the file has
+  since been moved (e.g. by Organise) — the path shown may
+  be stale.
+- The GUI (`gui.py`) needs a display to open its window; on a
+  headless machine it cannot be opened (Tk raises `TclError`),
+  so use the command-line tool there. Its underlying logic
+  was tested headless — see section 10 above.
 - The tool works on local folders only. It does not connect
   to Google Drive or Google Photos.

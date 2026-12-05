@@ -50,6 +50,46 @@ and then the modified date. To install Pillow:
 pip install -r requirements.txt   # Pillow only, optional
 ```
 
+## GUI (desktop window)
+
+There is also a simple desktop version, `gui.py`, using Tkinter
+only — Tkinter comes with Python, so there are no extra
+dependencies to install.
+
+```bash
+python3 gui.py
+```
+
+The window is titled "File Organiser" and has:
+
+- **Folder + Browse…** — pick the folder to work on.
+- **Search** — type part of a filename in "Name contains" and/or
+  an extension (e.g. `.jpg`), then press **Search**. Results
+  appear in the preview/results area.
+- **Tag a file** — pick a file with "Browse file…", type one or
+  more tags, then **Add tag**; or type a tag and press **Find tag**
+  to list files with that tag. Tags are stored in
+  `.organiser-tags.json` inside the chosen folder.
+- **Organise (preview)** — shows what would move, exactly as
+  `organise` on the command line. Nothing moves yet.
+- **Duplicates** — shows the exact-duplicate groups and how much
+  space the extra copies use. Nothing moves yet.
+- **Report** — shows the folder summary.
+- **Apply** — only enabled after an Organise or Duplicates
+  preview, and only applies that previewed action. It asks
+  "are you sure?" first. Duplicates are moved to `_duplicates/`;
+  files are never deleted.
+- **Clear** — empties the results area and disarms Apply.
+- A **status bar** at the bottom says what just happened.
+
+The GUI does not duplicate any of the tool's logic: every button
+calls the same functions in `organiser.py` and shows exactly the
+output the command-line tool would show. If a preview looks
+wrong, just close the window — nothing has moved.
+
+On a computer with no display (e.g. a server over SSH), the
+window cannot open; use the command-line tool instead.
+
 ## Examples
 
 All examples use a test folder. Try them on a **copy** of your
