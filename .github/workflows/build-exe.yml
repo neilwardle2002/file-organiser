@@ -1,0 +1,77 @@
+name: Build Windows exe
+
+# Builds a Windows .exe for the file organiser with PyInstaller.
+# Every push to main (and every pull request to main) produces a
+# downloadable build artifact. Pushing a tag like v1.0.0 also
+# attaches the .exe files to the GitHub Release for that tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  # Needed by softprops/action-gh-release to create a release
+  # and upload assets to it.
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+
+      - name: Install Pillow (optional)
+        # Pillow is optional for the tool — EXIF dates fall back
+        # to the built-in JPEG reader without it — so do not
+        # fail the build if this install fails.
+        continue-on-error: true
+        run: pip install -r requirements.txt
+
+      - name: Build the GUI exe
+        # --windowed: no console window behind the Tkinter GUI.
+        # --onefile: a single FileOrganiser.exe in dist/.
+        # --clean --noconfirm: do not prompt if a .spec file
+        # already exists from a previous build in the same run.
+        run: pyinstaller --onefile --windowed --clean --noconfirm --name FileOrganiser gui.py
+
+      - name: Build the CLI exe
+        # Console exe for organiser.py, so --help and command
+        # output still show in a terminal.
+        run: pyinstaller --onefile --clean --noconfirm --name organiser organiser.py
+
+      - name: Upload the exe files as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FileOrganiser-windows
+          path: |
+            dist/FileOrganiser.exe
+            dist/organiser.exe
+          retention-days: 30
+
+      - name: Attach the exe files to the GitHub Release
+        # Only on a tag push (refs/tags/v*), e.g. v1.0.0.
+        # The action creates the release for the tag if it
+        # does not already exist.
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/FileOrganiser.exe
+            dist/organiser.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
