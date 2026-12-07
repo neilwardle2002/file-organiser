@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tkinter as tk
@@ -100,6 +101,93 @@ def report_folder(folder: str) -> tuple[int, str]:
     return run_cli(["report", folder])
 
 
+def export_report(folder: str, out: str) -> tuple[int, str]:
+    """Export the folder report as JSON to `out`."""
+    return run_cli(["report", folder, "--export", out])
+
+
+def similar_files(folder: str) -> tuple[int, str]:
+    """Preview similar / dark / blank photos in a folder."""
+    return run_cli(["similar", folder])
+
+
+def apply_similar(folder: str) -> tuple[int, str]:
+    """Move flagged similar files to _similar/ (never delete)."""
+    return run_cli(["similar", folder, "--apply"])
+
+
+def empty_folders(folder: str) -> tuple[int, str]:
+    """List empty folders in a folder."""
+    return run_cli(["empty", folder])
+
+
+def apply_empty_folders(folder: str) -> tuple[int, str]:
+    """Remove verified-empty folders (explicit, previewed first)."""
+    return run_cli(["empty", folder, "--apply", "--remove-empty"])
+
+
+def large_files(folder: str) -> tuple[int, str]:
+    """List large files and old installers in a folder."""
+    return run_cli(["large", folder, "--installers"])
+
+
+def preview_sort(folder: str) -> tuple[int, str]:
+    """Dry-run preview of sorting a Downloads-style folder."""
+    return run_cli(["sort", folder])
+
+
+def apply_sort(folder: str) -> tuple[int, str]:
+    """Actually sort a Downloads-style folder into categories."""
+    return run_cli(["sort", folder, "--apply"])
+
+
+def preview_rename(folder: str) -> tuple[int, str]:
+    """Dry-run preview of bulk renaming (strip ' (1)' copies)."""
+    return run_cli(["rename", folder, "--strip-copies"])
+
+
+def apply_rename(folder: str) -> tuple[int, str]:
+    """Actually rename files, stripping ' (1)' copies."""
+    return run_cli(["rename", folder, "--strip-copies", "--apply"])
+
+
+def content_search(folder: str, text: str) -> tuple[int, str]:
+    """Find files containing `text`."""
+    return run_cli(["content", folder, "--text", text])
+
+
+def undo_moves(folder: str) -> tuple[int, str]:
+    """Preview undoing the folder's logged moves."""
+    return run_cli(["undo", folder])
+
+
+def apply_undo(folder: str) -> tuple[int, str]:
+    """Actually undo the folder's logged moves."""
+    return run_cli(["undo", folder, "--apply"])
+
+
+GUI_CONFIG_FILE = Path.home() / ".file-organiser.json"
+
+
+def load_last_folder() -> str:
+    """The last folder used in the GUI, remembered between runs."""
+    try:
+        data = json.loads(GUI_CONFIG_FILE.read_text(encoding="utf-8"))
+        folder = data.get("last_folder", "")
+        return folder if isinstance(folder, str) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def save_last_folder(folder: str) -> None:
+    try:
+        GUI_CONFIG_FILE.write_text(
+            json.dumps({"last_folder": folder}, indent=2),
+            encoding="utf-8")
+    except OSError:
+        pass
+
+
 def tag_file(folder: str, file: str, tags: list[str]) -> tuple[int, str]:
     """Add tag(s) to a file. Tags are stored in the folder's
     .organiser-tags.json, so they travel with that folder."""
@@ -144,7 +232,7 @@ class OrganiserApp:
         folder_frame = tk.Frame(root)
         folder_frame.pack(fill="x", padx=10, pady=(10, 5))
         tk.Label(folder_frame, text="Folder:").pack(side="left")
-        self.folder_var = tk.StringVar()
+        self.folder_var = tk.StringVar(value=load_last_folder())
         self.folder_entry = tk.Entry(folder_frame, textvariable=self.folder_var)
         self.folder_entry.pack(side="left", fill="x", expand=True, padx=5)
         tk.Button(folder_frame, text="Browse…",
@@ -195,12 +283,32 @@ class OrganiserApp:
                   command=self.on_duplicates_preview).pack(side="left", padx=2)
         tk.Button(action_frame, text="Report",
                   command=self.on_report).pack(side="left", padx=2)
+        tk.Button(action_frame, text="Sort Downloads",
+                  command=self.on_sort_preview).pack(side="left", padx=2)
+        tk.Button(action_frame, text="Similar",
+                  command=self.on_similar_preview).pack(side="left", padx=2)
         self.apply_button = tk.Button(
             action_frame, text="Apply", state="disabled",
             command=self.on_apply)
         self.apply_button.pack(side="right", padx=2)
         tk.Button(action_frame, text="Clear",
                   command=self.clear_results).pack(side="right", padx=2)
+
+        # -- More actions ------------------------------------------------
+        more_frame = tk.Frame(root)
+        more_frame.pack(fill="x", padx=10, pady=5)
+        tk.Button(more_frame, text="Empty folders",
+                  command=self.on_empty).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Large files",
+                  command=self.on_large).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Rename (preview)",
+                  command=self.on_rename_preview).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Content search",
+                  command=self.on_content_search).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Export report",
+                  command=self.on_export_report).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Undo (preview)",
+                  command=self.on_undo_preview).pack(side="left", padx=2)
 
         # -- Results area -----------------------------------------------
         tk.Label(root, text="Preview / results:").pack(
@@ -243,6 +351,7 @@ class OrganiserApp:
         chosen = filedialog.askdirectory(title="Choose a folder to organise")
         if chosen:
             self.folder_var.set(chosen)
+            save_last_folder(chosen)
             self.set_pending(None, "")
             self.status_var.set(f"Folder: {chosen}")
 
@@ -261,6 +370,7 @@ class OrganiserApp:
             messagebox.showwarning("File Organiser", err)
             self.status_var.set(err)
             return None
+        save_last_folder(folder)
         return folder
 
     # -- button handlers ---------------------------------------------------
@@ -329,26 +439,124 @@ class OrganiserApp:
         self.show(out, f"Tag search done: {tag}")
         self.set_pending(None, "")
 
+    def on_sort_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = preview_sort(folder)
+        self.show(out, "Sort preview — nothing moved. Press Apply to sort these files.")
+        self.set_pending("sort", folder)
+
+    def on_similar_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = similar_files(folder)
+        self.show(out, "Similar-photo preview — nothing moved. Press Apply to move flagged files to _similar/.")
+        self.set_pending("similar", folder)
+
+    def on_empty(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = empty_folders(folder)
+        self.show(out, "Empty folders listed — nothing removed. Press Apply to remove the verified-empty folders.")
+        self.set_pending("empty", folder)
+
+    def on_large(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = large_files(folder)
+        self.show(out, "Large files listed.")
+        self.set_pending(None, "")
+
+    def on_rename_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = preview_rename(folder)
+        self.show(out, "Rename preview — nothing renamed. Press Apply to rename.")
+        self.set_pending("rename", folder)
+
+    def on_content_search(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        text = self.search_var.get().strip()
+        if not text:
+            messagebox.showwarning(
+                "File Organiser",
+                "Type the text to look for in 'Name contains' first.")
+            return
+        _code, out = content_search(folder, text)
+        self.show(out, "Content search done.")
+        self.set_pending(None, "")
+
+    def on_export_report(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        out = filedialog.asksaveasfilename(
+            title="Export report as",
+            initialfile="organiser-report.json",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json"), ("Text", "*.txt")])
+        if not out:
+            return
+        _code, result = export_report(folder, out)
+        self.show(result, f"Report exported to {out}.")
+
+    def on_undo_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = undo_moves(folder)
+        self.show(out, "Undo preview — nothing moved. Press Apply to undo these moves.")
+        self.set_pending("undo", folder)
+
     def on_apply(self) -> None:
         if not self.pending_action:
             return
         action = self.pending_action
         folder = self.pending_folder
-        if action == "organise":
-            question = ("Move the files shown in the Organise preview?\n\n"
-                        "Photos go to Photos/YYYY/MM/ and other files to "
-                        "their type folders. Nothing is deleted.")
-        else:  # duplicates
-            question = ("Move the extra duplicate copies shown in the "
-                        "preview to _duplicates/?\n\nThe earliest copy of "
-                        "each group is kept. Nothing is deleted.")
+        questions = {
+            "organise": ("Move the files shown in the Organise preview?\n\n"
+                         "Photos go to Photos/YYYY/MM/ and other files to "
+                         "their type folders. Nothing is deleted."),
+            "duplicates": ("Move the extra duplicate copies shown in the "
+                           "preview to _duplicates/?\n\nThe earliest copy of "
+                           "each group is kept. Nothing is deleted."),
+            "sort": ("Sort the files shown in the preview into Music / "
+                     "Games / Films / Work Files / Learning / Books / "
+                     "Installers?\n\nNothing is deleted."),
+            "rename": ("Rename the files shown in the preview?\n\n"
+                       "Only the ' (1)' / ' - Copy' suffixes are removed. "
+                       "Nothing is deleted."),
+            "similar": ("Move the flagged similar / dark / blank photos "
+                        "shown in the preview to _similar/?\n\nNothing is "
+                        "deleted — check the preview first, this is a "
+                        "heuristic."),
+            "empty": ("Remove the empty folders shown in the preview?\n\n"
+                      "Only folders verified to hold 0 files are removed. "
+                      "Nothing else is deleted."),
+            "undo": ("Move the files back to where they were, as shown in "
+                     "the Undo preview?"),
+        }
+        question = questions.get(action, "Apply this preview?")
         if not messagebox.askyesno("Apply — are you sure?", question):
             self.status_var.set("Apply cancelled — nothing moved.")
             return
-        if action == "organise":
-            _code, out = apply_organise(folder)
-        else:
-            _code, out = apply_duplicates(folder)
+        runners = {
+            "organise": apply_organise,
+            "duplicates": apply_duplicates,
+            "sort": apply_sort,
+            "rename": apply_rename,
+            "similar": apply_similar,
+            "empty": apply_empty_folders,
+            "undo": apply_undo,
+        }
+        _code, out = runners[action](folder)
         self.show(out, "Applied.")
         # The preview has now been used up; a new preview is needed
         # before Apply can run again.
