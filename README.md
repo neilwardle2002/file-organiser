@@ -36,8 +36,73 @@ only the standard library, that can:
     files back to where they were.
 11. **Report a summary** — total files and size, largest files,
     undated photos, duplicate groups, similar-photo groups,
-    empty folders, large files and old installers. Export it
+    empty folders, large files and old installers, plus what is
+    sitting in quarantine (`_similar/` / `_duplicates/`) and how
+    much of it is old enough to purge. Export it
     with `report --export report.json`.
+12. **Compare images side by side** (`compare`) — see two similar
+    or duplicate photos next to each other, with name, size, date
+    taken/modified and dimensions under each, and keep one; the
+    other moves to `_similar/` (similar) or `_duplicates/`
+    (exact duplicates), never deleted.
+13. **Purge old quarantined files** (`purge`) — files in
+    `_similar/` and `_duplicates/` older than a chosen number of
+    days (default 30) can be permanently deleted, preview first,
+    only with `--apply` and a confirmation in the GUI. This is
+    the tool's only permanent deletion, and it never runs on a
+    timer or in the background.
+14. **Google Photos Takeout helper** (`takeout`) — sorts a
+    Takeout export back into `Photos/YYYY/MM/` (videos into
+    `Videos/YYYY/MM/`), using the Takeout JSON sidecars for the
+    real taken date where present, falling back to EXIF /
+    filename / modified date as `organise` does. Handles
+    `-edited` and `(1)` suffixed files. Preview first.
+15. **"What's changed" report** (`changes`) — compares a folder
+    against a saved snapshot (`.organiser-snapshot.json` in the
+    folder) and reports new, moved and deleted files, big new
+    files, new duplicate groups and the total size change.
+    First run creates the snapshot. Also shown in `report`.
+16. **Schedule a weekly preview** (`schedule`) — creates a
+    weekly scheduled task (schtasks on Windows, a cron entry on
+    Linux/mac) that runs a `report` and saves it to a file.
+    Preview/report only — it never moves or deletes anything.
+17. **PC health check** (`health`) — disk space per drive
+    (PASS/WARN/FAIL: WARN below 15% free or below 15 GB, FAIL
+    below 10% free or below 10 GB), biggest folders, largest
+    files, old installers, empty folders, totals and uptime.
+    Read-only — it points at the Windows checks to run
+    yourself (CrystalDiskInfo for SMART, `sfc /scannow`, DISM,
+    Windows Memory Diagnostic) and never runs them, and it
+    does not read SMART itself. Export it with
+    `health --export health.json`.
+18. **Broken shortcuts** (`shortcuts`) — finds Windows `.lnk`
+    and `.url` shortcuts whose target no longer exists.
+    Preview first; `--apply` moves only the broken ones to a
+    `_broken-shortcuts/` folder (never deleted, logged for
+    `undo`). Shortcuts whose target cannot be read are listed
+    as "unknown target", not moved; web `.url` links are
+    listed, not moved.
+
+## What's new in v1.4.0
+
+Items 17 and 18 above are new in v1.4.0. The GUI has a
+"Health check" button and a "Broken shortcuts" button.
+See "New in v1.4.0" near the end of this file for the details
+and the limitations.
+
+## What's new in v1.3.0
+
+Items 14, 15 and 16 above are new in v1.3.0. The GUI has a
+"Takeout (preview)" button, a "What's changed" button and a
+"Schedule" button. See "New in v1.3.0" near the end of this
+file for the details and the limitations.
+
+## What's new in v1.2.0
+
+Items 12 and 13 above are new in v1.2.0. The GUI has a
+"Compare side-by-side" button and a "Purge (preview)" button
+with a configurable number of days. See "New in v1.2.0" near
+the end of this file for the details and the limitations.
 
 ## What's new in v1.1.0
 
@@ -53,14 +118,30 @@ a heuristic, not an exact test).
 ## Safety first
 
 - **Dry-run is the default.** `organise`, `duplicates`, `similar`,
-  `sort` and `rename` only show what they *would* do. Nothing
-  is moved unless you add `--apply`.
-- **Files are never deleted.** Duplicate extras are moved to
-  `_duplicates/`, similar-photo extras to `_similar/`, where you
-  can check them and restore them. There is no delete command
-  at all — the one exception is `empty --apply --remove-empty`,
-  which removes only folders verified to contain 0 files,
-  and only when you ask for it explicitly.
+  `sort`, `rename`, `compare`, `takeout` and `purge` only show what they
+  *would* do. Nothing is moved or deleted unless you add `--apply`.
+  `changes` never moves or deletes anything at all — its first run
+  only writes the snapshot file. `schedule` never moves or deletes
+  anything either: the scheduled job only runs `report` and saves
+  it to a file, and it is never installed without you asking
+  (`--script-only` only writes the script and prints the command).
+- **Files are never deleted — except by `purge`.** Duplicate extras
+  are moved to `_duplicates/`, similar-photo extras to `_similar/`,
+  broken shortcuts to `_broken-shortcuts/`,
+  where you can check them and restore them with `undo`. Only
+  `purge` permanently deletes anything, and only files inside
+  those two holding folders that are older than the days you set
+  (default 30, counted from when the file was moved into
+  quarantine, else its modified date), only with `--apply`, and
+  only after a preview — in the GUI it also asks for confirmation.
+  There is no timer, no background deletion, and `purge` never
+  touches anything outside `_similar/` and `_duplicates/`.
+  Purged files are recorded in `.organiser-purged.json`, and
+  their undo-log entries are removed so `undo` cannot try to
+  restore a deleted file. The only other removal is
+  `empty --apply --remove-empty`, which removes only folders
+  verified to contain 0 files, and only when you ask for it
+  explicitly.
 - **Every applied move is logged** to `.organiser-moves.json`
   in the folder, so `undo` can move files back.
 - **Hidden files are skipped by default** (use `--include-hidden`
@@ -129,11 +210,51 @@ The window is titled "File Organiser" and has:
 - **Export report** — asks where to save the report (JSON).
 - **Undo (preview)** — previews moving files back to where
   they were, from `.organiser-moves.json`. Apply reverses them.
-- **Report** — shows the folder summary.
+- **Compare side-by-side** — opens a window showing the first
+  comparable pair: the two images next to each other, with
+  name, size, date and dimensions under each, and "Keep left" /
+  "Keep right" buttons. The kept file stays where it is; the
+  other moves to `_similar/` or `_duplicates/`. Nothing is
+  deleted. Needs a display; without one, use `compare` on the
+  command line. Thumbnails need Pillow — without it, the window
+  still shows the filenames and details.
+- **Purge (preview)** — type the number of days (default 30) and
+  preview the files in `_similar/` and `_duplicates/` older than
+  that. Press Apply and confirm to permanently delete them.
+- **Report** — shows the folder summary, including what is in
+  quarantine and how much of it is older than 30 days, and what
+  has changed since the last snapshot (see `changes`).
+- **Takeout (preview)** — previews sorting a Google Photos
+  Takeout export into `Photos/YYYY/MM/` using the JSON sidecars
+  for the taken dates. Nothing moves yet; Apply sorts the export.
+  The sidecars and `archive_browser.html` stay where they are.
+- **What's changed** — reports new, moved and deleted files, big
+  new files, new duplicate groups and the size change since the
+  folder's last snapshot. The first press creates the snapshot;
+  later presses diff against it. Nothing moves.
+- **Schedule** — shows the current weekly preview schedule and
+  creates a ready-made script (`.bat` on Windows, `.sh` on
+  Linux/mac) that runs a weekly `report` and saves it to a file,
+  plus the schtasks / cron command to install it. Preview/report
+  only — nothing is installed until you run the command shown.
+- **Health check** — read-only report: disk space on every drive
+  (C:, D:, E:, … on Windows) with a PASS / WARN / FAIL per drive,
+  biggest folders, largest files, old installers, empty folders
+  and uptime, plus the Windows checks to run yourself
+  (CrystalDiskInfo for SMART, `sfc /scannow`, DISM, Windows
+  Memory Diagnostic). It never runs any of those checks itself.
+  Use "Export report" for `report`; for health, run
+  `health <folder> --export health.json` on the command line.
+- **Broken shortcuts** — lists `.lnk` / `.url` shortcuts whose
+  target is gone, with the target shown. Press Apply (after a
+  confirmation) to move only the broken ones to
+  `_broken-shortcuts/`; shortcuts with an unknown target and web
+  links are listed, not moved. Nothing is deleted.
 - **Apply** — only enabled after an Organise, Duplicates, Sort,
-  Similar, Empty folders, Rename or Undo preview, and only
+  Similar, Empty folders, Rename, Undo or Purge preview, and only
   applies that previewed action. It asks "are you sure?" first.
-  Duplicates are moved to `_duplicates/`; files are never deleted.
+  Duplicates are moved to `_duplicates/`; files are never deleted,
+  except by Purge (see above).
 - **Clear** — empties the results area and disarms Apply.
 - The GUI remembers the last folder used (saved in
   `~/.file-organiser.json`) and re-opens on it next time.
@@ -347,6 +468,87 @@ python3 organiser.py report ~/Pictures
 python3 organiser.py report ~/Pictures --top 5
 ```
 
+### Google Photos Takeout — sort an export by taken date
+
+```bash
+# Preview what would move (dry-run, the default)
+python3 organiser.py takeout ~/Takeout/"Google Photos"
+
+# Actually sort the export
+python3 organiser.py takeout ~/Takeout/"Google Photos" --apply
+```
+
+A photo whose sidecar says it was taken on 2019-03-04 goes to
+`Photos/2019/03/`, even if Google stripped the date from the
+file itself and its filename says 2021. `-edited` copies use
+the original's sidecar, `(1)` copies use the `IMG_1234.jpg(1).json`
+sidecar, and files with no sidecar fall back to EXIF / filename /
+modified date, exactly as `organise` does. The `.json` sidecars
+and Takeout's `archive_browser.html` are left in place, and the
+moves are logged for `undo`. Non-photo files in the export go to
+their type folders, as `organise` does.
+
+### What's changed — snapshot and diff
+
+```bash
+# First run: creates .organiser-snapshot.json in the folder
+python3 organiser.py changes ~/Pictures
+
+# Later runs: new / moved / deleted files, big new files,
+# new duplicate groups, total size change
+python3 organiser.py changes ~/Pictures
+
+# Only changes for files modified on or after a date
+python3 organiser.py changes ~/Pictures --since 2026-12-01
+
+# Report, then save a fresh snapshot
+python3 organiser.py changes ~/Pictures --update
+```
+
+The snapshot records each file's size, modified date and MD5
+hash (files over 100 MB are listed without a hash, so they can
+be reported as new or deleted but not recognised as moved).
+`report` also shows a one-line summary of the changes since
+the snapshot, if one exists.
+
+### Schedule — a weekly preview on a timer
+
+```bash
+# Create a weekly preview: every Sunday at 09:00, run a report
+# on ~/Pictures and save it to organiser-weekly-report.json
+python3 organiser.py schedule --add --folder ~/Pictures
+
+# Just generate the script and print the command, install nothing
+python3 organiser.py schedule --add --folder ~/Pictures --script-only
+
+# Show the current schedule / remove it again
+python3 organiser.py schedule --list
+python3 organiser.py schedule --remove
+```
+
+`--add` writes a small script — `organiser-weekly-preview.bat`
+on Windows, `organiser-weekly-preview.sh` on Linux/mac — into
+the folder, and installs it as a weekly scheduled task
+(`schtasks` on Windows, a cron entry on Linux/mac). The script
+only runs `organiser.py report <folder> --export <report file>`:
+preview/report only, never `--apply`, so the scheduled job
+never moves or deletes anything. On Windows the schtasks
+command it runs is:
+
+```text
+schtasks /create /tn "File Organiser weekly preview" /tr "\"C:\Users\Neil\Pictures\organiser-weekly-preview.bat\"" /sc weekly /d SUN /st 09:00 /f
+```
+
+If creating the task fails (for example it needs an
+administrator Command Prompt), run that command yourself —
+`--script-only` prints it without installing anything.
+`--day` (MON–SUN) and `--time` (HH:MM) change when it runs;
+`--report` and `--script` change where the report and the
+script go. `--remove` takes the schedule entry out again; the
+script file is left in place for you to delete or keep. The
+weekly report file is excluded from `changes` snapshots, so
+the scheduled report does not show up as a new file every week.
+
 Example output:
 
 ```
@@ -362,6 +564,69 @@ Report for /home/neil/Pictures
   Largest 10 file(s):
     ...
 ```
+
+### Health check — disk space, biggest folders, uptime
+
+```bash
+python3 organiser.py health ~/Pictures
+python3 organiser.py health ~/Pictures --export health.json
+python3 organiser.py health ~/Pictures --export health.txt --format text
+```
+
+A drive is **WARN** when free space is below 15% of the drive
+or below 15 GB, and **FAIL** when below 10% free or below 10 GB
+— either condition alone is enough, so a nearly-full small
+drive and a large drive with only a few GB left are both
+flagged. On Windows every drive letter that exists is checked
+(C:, D:, E:, …); on Linux/mac every mount in `/proc/mounts`
+that exists is checked, plus the folder's own mount point.
+The report also lists the biggest folders (top 10), largest
+files, old installers, empty folders, total files/size and
+uptime. It is read-only: it never moves, deletes or repairs
+anything.
+
+SMART is deliberately not read by the tool — it needs a
+separate library / `smartctl`, and its status is a drive
+self-report, not a failure countdown. Instead the report
+lists the checks to run yourself:
+
+- **SMART / drive health:** CrystalDiskInfo (free, needs Admin)
+- **System files:** `sfc /scannow` (Admin Command Prompt)
+- **Windows image:** `DISM /Online /Cleanup-Image /RestoreHealth`
+  (Admin, 10–30 min) — only if `sfc` reports problems it
+  cannot fix
+- **Memory:** Windows Memory Diagnostic (`mdsched`) — needs a
+  reboot, 5–10 min
+- **Stability:** Reliability Monitor / Event Viewer — recent
+  crashes and driver errors
+
+### Broken shortcuts — find them, move them aside
+
+```bash
+python3 organiser.py shortcuts ~/Desktop
+python3 organiser.py shortcuts ~/Desktop --apply
+```
+
+`.lnk` targets are read from the Shell Link file itself
+(stdlib only: the LinkInfo block, Unicode base path first,
+then the ANSI one, with `%VARIABLES%` expanded). `.url`
+targets come from the `URL=` line. A shortcut is reported as:
+
+- **ok** — its target exists (a relative target is resolved
+  against the shortcut's own folder);
+- **broken** — its target no longer exists;
+- **unknown** — the target could not be read (not a Shell Link,
+  no LinkInfo, or a `.url` with no `URL=` line);
+- **web** — a `.url` pointing at a web address (not a file, so
+  it cannot be "broken" as a file link).
+
+Dry-run by default; `--apply` moves only the **broken** ones
+to `_broken-shortcuts/` in the folder, logs the moves to
+`.organiser-moves.json` (so `undo` restores them) and updates
+tags. Unknown-target shortcuts and web links are listed, not
+moved — check them by hand. Shortcuts already in
+`_broken-shortcuts/` (or `_duplicates/` / `_similar/`) are not
+re-reported on a second run. Nothing is ever deleted.
 
 "Undated" means a photo had no EXIF date and no date in its
 filename, so the modified date would be used to place it. Those
@@ -511,6 +776,220 @@ Undo previews first, reverses moves in reverse order, and
 removes the undone entries from the log. It does not undo
 empty-folder removal (there is no record of a deleted folder
 to restore).
+
+## New in v1.2.0
+
+### Compare images side by side
+
+```bash
+python3 organiser.py compare ~/Pictures
+python3 organiser.py compare ~/Pictures --source duplicates
+python3 organiser.py compare ~/Pictures --keep "2021-06-01-a.jpg" \
+    --move "2021-06-01-b.jpg" --apply
+```
+
+`compare` lists every comparable group — same-time similar
+pairs and exact-duplicate groups — with each file's name, size,
+date taken/modified and dimensions. With `--keep` and `--move`
+it keeps the first file where it is and moves the other(s) to
+quarantine (`_similar/` for similar pairs, `_duplicates/` for
+exact duplicates, or `--holding` to choose). Dry-run by default;
+`--apply` moves them, logs the move for undo, and updates tags.
+
+In the GUI, "Compare side-by-side" opens a window with the two
+images next to each other (a thumbnail when Pillow is installed,
+filenames and details when it is not — the window never crashes
+headless, it simply is not opened there) and "Keep left" /
+"Keep right" buttons. Groups with more than two members are
+compared again after the first choice, until one file is left.
+Nothing is ever permanently deleted by a compare decision.
+
+### Purge — retention for the quarantine folders
+
+```bash
+python3 organiser.py purge ~/Pictures
+python3 organiser.py purge ~/Pictures --days 60 --folder similar
+python3 organiser.py purge ~/Pictures --days 30 --apply
+```
+
+`_similar/` and `_duplicates/` are a quarantine, not a bin:
+files sit there until you explicitly purge them. `purge`
+lists only files inside those two folders that are older than
+the days you set (default 30). Age is counted from when the
+file was moved into quarantine (from `.organiser-moves.json`)
+when that is known, otherwise from the file's modified date.
+Preview first; `--apply` permanently deletes the listed files
+and records them in `.organiser-purged.json`, and removes their
+entries from the undo log so `undo` cannot try to restore them.
+There is no timer and no background deletion — `purge` only
+runs when you run it, and it never touches anything outside
+`_similar/` and `_duplicates/`, however old it is. In the GUI,
+"Purge (preview)" takes the number of days from the box next
+to it, and Apply asks for confirmation with an explicit
+"permanently deleted" warning.
+
+`report` now also shows what is in quarantine and how many
+files are older than 30 days, so you can see at a glance
+whether a purge is due.
+
+## New in v1.3.0
+
+### Google Photos Takeout helper
+
+```bash
+python3 organiser.py takeout ~/Takeout/"Google Photos"
+python3 organiser.py takeout ~/Takeout/"Google Photos" --apply
+```
+
+`takeout` sorts a Google Photos Takeout export the way
+`organise` sorts a folder — photos to `Photos/YYYY/MM/`,
+videos to `Videos/YYYY/MM/`, other files to their type
+folders, Live Photo `.mov` files travelling with their still
+— but the taken date comes from the Takeout JSON sidecar
+(`<file>.json`, `photoTakenTime` first, then `creationTime`)
+before EXIF / filename / modified date, because Google strips
+the date from the exported files. Sidecar quirks handled:
+
+- `IMG_1234-edited.jpg` — usually has no sidecar of its own,
+  so the original's `IMG_1234.jpg.json` is used.
+- `IMG_1234(1).jpg` — the sidecar may be `IMG_1234.jpg(1).json`
+  (the `(1)` after the media extension, before `.json`).
+- `IMG_1234 (1).jpg` — falls back to `IMG_1234.jpg.json`.
+- A sidecar that is broken, or has no date in it, falls back
+  to EXIF / filename / modified date, as `organise` does.
+
+The `.json` sidecars and Takeout's `archive_browser.html` are
+left in place (they are metadata, not media), and the preview
+says how many files were dated from a sidecar. Dry-run by
+default; `--apply` moves the files and logs them for `undo`.
+Nothing is deleted. In the GUI, "Takeout (preview)" does the
+same, and Apply sorts the export.
+
+Limitations: sidecars are read, never moved, so after sorting
+they stay in the export folder while the photos move — keep
+the export folder until you no longer need them. `-edited`
+files keep their `-edited` name; use `rename --strip-copies`
+afterwards if you want the `(1)` suffixes cleaned up. The
+tool does not download anything from Google Photos — run the
+Takeout export yourself first (Google Takeout, download the
+archive, unzip it).
+
+### "What's changed" report
+
+```bash
+python3 organiser.py changes ~/Pictures
+python3 organiser.py changes ~/Pictures --since 2026-12-01 --update
+```
+
+The first run creates `.organiser-snapshot.json` in the folder
+(size, modified date and MD5 for every file); later runs diff
+against it and report new files, moved files (same content at
+a new path), deleted files, big new files (default 100 MB, see
+`--big-size`), new duplicate groups, and the total size change.
+`--since DATE` limits the new/moved/deleted lists to files
+modified on or after that date (`--since LAST` is the default
+behaviour); `--update` saves a fresh snapshot after reporting.
+`report` shows a one-line changes summary when a snapshot
+exists, and `report --export` includes it as JSON.
+
+Limitations: a file edited in place (same path, changed
+content) is not reported — only new, moved and deleted files
+are. Moved detection needs the MD5, so files over 100 MB
+(stored without a hash) show as deleted + new instead of
+moved. The snapshot is per folder: moving the whole folder
+still works (paths are relative), but the snapshot notes the
+old location.
+
+### Schedule a weekly preview
+
+```bash
+python3 organiser.py schedule --add --folder ~/Pictures --script-only
+python3 organiser.py schedule --list
+python3 organiser.py schedule --remove
+```
+
+`schedule --add` writes a ready-made script into the folder
+(`organiser-weekly-preview.bat` on Windows,
+`organiser-weekly-preview.sh` on Linux/mac) and installs it as
+a weekly task — `schtasks /create … /sc weekly /d SUN /st 09:00`
+on Windows, a cron line (`0 9 * * 0 … # file-organiser weekly
+preview`) on Linux/mac. The script only runs `organiser.py
+report <folder> --export organiser-weekly-report.json`:
+preview/report only, never `--apply`, so the scheduled job
+never moves or deletes anything. `--script-only` only writes
+the script and prints the command, installing nothing — use it
+if creating the task needs an administrator prompt, or to check
+the command first. `--day` and `--time` change when it runs
+(default Sunday 09:00). `--list` shows the current schedule;
+`--remove` takes the entry out again (the script file stays).
+In the GUI, "Schedule" shows the current schedule and creates
+the script, without installing anything — run the command it
+shows to install the schedule.
+
+Limitations: on Windows the schtasks command is generated but
+could not be run end-to-end from this Linux machine — if
+`schtasks /create` fails on the PC, run the printed command in
+an administrator Command Prompt. The cron entry is installed
+with `crontab` and marked with a `# file-organiser weekly
+preview` comment, so `--remove` (and a second `--add`) can
+find it; other crontab entries are left alone. The scheduled
+report overwrites the same report file each week.
+
+## New in v1.4.0
+
+### Health check
+
+```bash
+python3 organiser.py health ~/Pictures
+python3 organiser.py health ~/Pictures --export health.json
+```
+
+`health` is a read-only report for a folder and its drives:
+disk space per drive with PASS / WARN / FAIL (WARN below 15%
+free or below 15 GB, FAIL below 10% free or below 10 GB),
+biggest folders, largest files, old installers (180 days+),
+empty-folder count, total files/size and uptime
+(`/proc/uptime` on Linux, `GetTickCount64` on Windows, else
+"unknown"). `--export` writes JSON (default) or text.
+In the GUI, "Health check" shows the same report; there is
+no Apply for it, because a health check changes nothing.
+
+Limitations: the tool does not read SMART itself and never
+runs `sfc`, DISM or the Memory Diagnostic — it lists them
+(see the Examples section) for you to run yourself, because
+they need Admin rights, a reboot, or 10–30 minutes. Drive
+letters on Windows are probed A–Z; on Linux the mounts come
+from `/proc/mounts`, so a mount that is not listed there is
+not checked. Uptime on macOS is reported as "unknown"
+(no `/proc/uptime` there).
+
+### Broken shortcuts
+
+```bash
+python3 organiser.py shortcuts ~/Desktop
+python3 organiser.py shortcuts ~/Desktop --apply
+```
+
+`shortcuts` finds `.lnk` and `.url` shortcuts whose target
+is gone. `.lnk` targets are parsed stdlib-only from the
+Shell Link LinkInfo block (Unicode base path first, ANSI
+fallback); `.url` targets come from the `URL=` line.
+Statuses are ok / broken / unknown / web (see the Examples
+section). Preview first; `--apply` moves only the broken
+ones to `_broken-shortcuts/`, logs them for `undo` and
+updates tags. In the GUI, "Broken shortcuts" previews and
+Apply moves them after a confirmation.
+
+Limitations: a `.lnk` whose target uses a shell namespace
+(e.g. a Control Panel item) rather than a file path has no
+usable LocalBasePath and is reported "unknown", not broken.
+A shortcut pointing at a network drive that is currently
+disconnected is reported "broken" even though the target
+may come back when the drive reconnects — check the target
+before applying. On Linux, a shortcut pointing at a Windows
+path (e.g. `C:\Users\...`) is reported "broken" because that
+path does not exist here; that is correct on the PC, where
+the same path would be checked against the real drive.
 
 ## Licence
 

@@ -251,18 +251,28 @@ when the file is found under the tags folder.
   check the preview before `--apply`.
 - `sort` only sorts loose files at the top of the folder;
   subfolders are left alone (by design — a book folder must
-  stay intact for Calibre). `empty --remove-empty` is the only
-  removal in the tool, and it only removes folders verified
-  to hold 0 files.
+  stay intact for Calibre). `empty --remove-empty` removes
+  only folders verified to hold 0 files; `purge` is the tool's
+  only permanent file deletion, and it only ever deletes files
+  inside `_similar/` and `_duplicates/` older than the days
+  set, only with `--apply` after a preview (see section 14).
 - The GUI (`gui.py`) needs a display to open its window; on a
   headless machine it cannot be opened (Tk raises `TclError`),
   so use the command-line tool there. Its underlying logic
-  was tested headless — see section 10 above.
+  was tested headless — see section 10 above. The Compare
+  window is the same: it needs a display, and without Pillow
+  it shows filenames/details instead of thumbnails.
 - The tool works on local folders only. It does not connect
   to Google Drive or Google Photos. The sync bridge
   (`sync_bridge.py`) is the exception in workflow only: it
   writes a manifest for Neil to share via Drive/GitHub
   himself — it makes no network connection of its own.
+  `takeout` likewise does not download from Google Photos —
+  the Takeout export must be downloaded and unzipped first
+  (see section 15 for its limitations), and `schedule` only
+  generates the schtasks / cron command on this Linux machine
+  — the Windows task creation itself was not run end-to-end
+  here.
 
 ## 11. GitHub Actions workflow (build-exe.yml) — PASS (validated, not run)
 
@@ -517,3 +527,365 @@ round-trip the last folder via `~/.file-organiser.json`
    groups now need sizes within 20% of each other, no slack.
    After the fix the gradient photo stays in place and the
    burst pair is still found.
+
+## 14. v1.2.0 — side-by-side compare + purge/retention (tested 2026-12-07, Python 3.12.3, Pillow 10.2.0)
+
+Test script: `/tmp/test_v12.py` (not in the repo — it creates its
+own sample folders under `test-data/`, which is git-ignored, and
+removes them afterwards). **51 checks, all PASS** after one fix
+(see "Bugs found" below). The original sections 1–13 were also
+re-run and still pass (`report` on the sample still shows 14
+files, `duplicates` still finds 2 groups, `organise` dry-run
+still plans 14 moves).
+
+### 14.1 Compare — CLI and details
+
+On a folder with a same-time burst pair (`2021-06-01-a.jpg` /
+`2021-06-01-a2.jpg`, mtimes 1 s apart), an exact-duplicate
+pair (`note.txt` / `note-copy.txt`), a dark singleton and a
+normal photo:
+
+- `image_details()` returns name, size, filename date
+  (`2021-06-01`) and dimensions (`120x80`) for a JPEG, and
+  does not crash on a missing file (size 0).
+- `find_compare_pairs()` finds the similar pair and the
+  duplicate pair; the dark singleton is not a pair;
+  `--source similar` / `--source duplicates` filter correctly.
+- `compare` (list mode) prints both pairs with details and
+  moves nothing; `compare --keep … --move …` dry-run moves
+  nothing; `--apply` keeps the first file and moves the other
+  to `_similar/` (similar) or `_duplicates/` (duplicates),
+  and logs the move in `.organiser-moves.json`.
+- `--keep` without `--move` exits 2; `--keep` on a missing
+  file exits 2; `--move` naming the kept file moves nothing.
+- A 3-member similar group is one pair; `--move` repeated
+  moves both others to `_similar/`.
+- Tags follow a compare move (`tag find burst` returns the
+  `_similar/` path), and `undo --apply` restores the file.
+
+### 14.2 Purge — retention, scope and logs
+
+On a folder with `_similar/` and `_duplicates/` holding old
+(40 days) and young files, an old file at the top level, an
+old photo in `Photos/`, and a file whose mtime is recent but
+whose undo-log moved date is 40 days old:
+
+- `find_purge_candidates(days=30)` returns exactly the old
+  files in the holding folders — including the moved-date
+  case (basis `moved`) — and never the young files, never the
+  old files outside the holding folders.
+- `--days 90` returns nothing for 40-day-old files;
+  `--folder similar` lists only `_similar/`; `--days -1`
+  raises `ValueError` in the library and exits 2 on the CLI.
+- `purge` dry-run deletes nothing; `purge --folder similar
+  --apply` deletes only the old `_similar/` files; a second
+  `purge --apply` deletes the old `_duplicates/` file; a
+  third reports "nothing to purge". The young files, the
+  top-level old file and the old photo in `Photos/` all
+  survive every run.
+- `.organiser-purged.json` is written, valid JSON, listing the
+  purged files; the purged files' entries are removed from
+  `.organiser-moves.json` while other entries are kept.
+- `quarantine_summary()` counts the files left in quarantine;
+  `report --export report.json` includes `quarantine` and
+  `purgeable_30d_plus` fields, and the text report has a
+  quarantine line.
+- `organise` on the same folder does not re-move files out of
+  `_similar/` / `_duplicates/` (regression fix in v1.2.0 —
+  both holding folders are now skipped, as `_duplicates/`
+  already was).
+
+### 14.3 GUI (gui.py) — logic only, window not opened
+
+No display was available, as in section 10. The new headless
+wrappers (`compare_pairs`, `compare_details`, `compare_keep`,
+`preview_purge`, `apply_purge`) all return exit code 0 and
+behave as the CLI does: `compare_pairs` finds a burst pair,
+`compare_keep` moves the other file to `_similar/`,
+`preview_purge` is a dry-run, and `apply_purge` deletes only
+the old quarantined file. `make_thumbnail()` returns `None`
+without a display instead of crashing (it checks for a Tk
+root first, so Pillow's `PhotoImage` is never created
+headless). `CompareWindow` and `open_compare_window` exist;
+the window itself was not opened here, as it needs a display.
+
+## Bugs found and fixed during v1.2 testing
+
+1. `image_details()` crashed with `FileNotFoundError` on a
+   missing file, because `photo_date()` / `video_date()` call
+   `stat()` on the file. Fixed: the date lookup is wrapped
+   in `try/except OSError` and returns date `None`, source
+   `"missing"`.
+2. `organise` would re-move files out of `_similar/` on a
+   second run (it already skipped `_duplicates/`). Fixed:
+   `plan_organise()` now skips both holding folders, and
+   `find_duplicate_groups()` likewise skips `_similar/`.
+3. `make_thumbnail()` created a `PhotoImage` with no Tk root
+   on a headless machine, which Pillow only reported later
+   as an ignored `__del__` exception on stderr. Fixed: it
+   returns `None` immediately when `tk._default_root is None`.
+
+## 15. v1.3.0 — Google Photos Takeout helper, "what's changed", schedule (tested 2026-12-07, Python 3.12.3, Pillow 10.2.0)
+
+Test script: `/tmp/test_v13.py` (not in the repo — it creates its
+own sample folders under `test-data/`, which is git-ignored, and
+removes them afterwards). **75 checks, all PASS.** The v1.2 test
+script (`/tmp/test_v12.py`) was also re-run: 50/51 pass, the one
+failure being its version check expecting 1.2.0 (now 1.3.0) —
+not a regression. The v1.1 script (`/tmp/test_v11.py`) still
+passes fully (47 checks, no failures). The original sections
+1–12 were spot-checked again (`organise` dry-run still plans
+14 moves on the sample, `duplicates` still finds 2 groups,
+`report` still shows 14 files, `similar` still runs).
+
+### 15.1 Takeout
+
+Test folder with a photo whose sidecar says 2019-03-04 while
+its filename says 2021-01-15, an `-edited` file whose only
+sidecar belongs to the original (2020-07-07), a `(1)` copy
+with the `IMG_1234.jpg(1).json` sidecar (2018-01-02), a photo
+with no sidecar, a video with a `creationTime`-only sidecar
+(2017-05-05), a photo with a broken sidecar, a photo with a
+sidecar holding no date keys, a Live Photo pair
+(`IMG_20210122.jpg` + `.mov`) with a sidecar for the still
+(2020-02-02), plus `archive_browser.html` and `metadata.json`:
+
+- `takeout_sidecar_candidates()` returns the `-edited` fallback,
+  the `(1)` quirk name and the ` (1)` fallback in the right order.
+- `takeout_json_date()` prefers `photoTakenTime` over
+  `creationTime`, falls back to `creationTime`, and returns None
+  for a broken sidecar or one with no date keys.
+- `takeout_date()` returns the JSON date (2019-03-04, 2020-07-07,
+  2018-01-02) where a sidecar exists and the filename date
+  otherwise (2021-01-18, and for the broken/empty sidecars).
+- Dry-run plans 9 moves (7 photos, 1 video, 1 live-photo `.mov`),
+  reports "5 file(s) dated from their Takeout JSON sidecar", and
+  creates no `Photos/` folder — nothing moved. Sidecars,
+  `archive_browser.html` and `metadata.json` are not planned moves.
+- `--mode photos` plans no video.
+- `--apply` moves all 9 files to the JSON-dated folders
+  (`Photos/2019/03`, `Photos/2020/07`, `Photos/2018/01`,
+  `Photos/2020/02` with both Live Photo files,
+  `Videos/2017/05`); sidecars, the index and the metadata stay
+  in place; moves are logged to `.organiser-moves.json`.
+- `undo --apply` restores the files to the top level.
+- A folder with no sidecars at all behaves like `organise`
+  (filename dates, other files to `Documents/`).
+
+### 15.2 Changes
+
+Test folder starting with `a.txt` and `b.txt`, plus an
+`organiser-weekly-report.json` that must be excluded:
+
+- First `changes` run creates `.organiser-snapshot.json` (valid
+  JSON: `created`, `root`, `total_files: 2`, per-file size/mtime/
+  MD5; the snapshot itself and the weekly report are excluded).
+- A 101 MB sparse file is listed with `"md5": null` (the 100 MB
+  hash limit); it was removed again after that check.
+- After adding `c.txt` (same content as `a.txt`), renaming
+  `b.txt` to `b-renamed.txt`, adding identical `d.txt`/`e.txt`
+  and a 2 KB `big.bin`, `changes --big-size 1KB` reports:
+  4 new files, 1 moved (`b.txt -> b-renamed.txt`), 0 deleted,
+  1 big new file, 2 new duplicate groups (a/c and d/e),
+  total files 2 -> 6, size change +2.0 KB, and "Snapshot not
+  updated".
+- `--since <today>` still lists the 4 new files; `--since
+  <tomorrow>` lists 0; `--since LAST` matches the plain diff;
+  `--since not-a-date` exits 2.
+- `changes --update` refreshes the snapshot to 6 files; the
+  next run reports "Nothing changed since the snapshot."
+  (0 new, 0 moved, 0 deleted, +0 B).
+- Deleting `a.txt` is then reported as 1 deleted file,
+  total files 6 -> 5.
+- `report` on the folder includes a "Changes since snapshot"
+  line, and `report --export report.json` includes
+  `changes_since_snapshot` (`new_files: 0`, `gone_files: 1`);
+  `report` on a folder with no snapshot says "no snapshot yet".
+
+### 15.3 Schedule
+
+Generation only — the real crontab / Task Scheduler was never
+modified (the CLI tests use `--script-only`):
+
+- `generate_schedule()` on Linux writes
+  `organiser-weekly-preview.sh` (executable bit set) whose
+  content runs `report --export …` and contains no `--apply`;
+  the cron line is `0 9 * * 0 "<script>"  # file-organiser
+  weekly preview` and contains no `--apply`.
+- `schedule_report_command()` and the Windows `.bat` text
+  (`@echo off`, `report --export`) likewise contain no `--apply`.
+- `build_schtasks_command()` for a Windows path returns
+  `schtasks /create /tn "File Organiser weekly preview" /tr
+  "\"…organiser-weekly-preview.bat\"" /sc weekly /d SUN /st
+  09:00 /f`, with no `--apply`; `generate_schedule(...,
+  windows=True)` writes the `.bat` and a WED 18:30 command.
+- `parse_schedule_time()` accepts `09:00` / `23:59` and rejects
+  `25:00`, `9am`, `09:60`, `0900`.
+- CLI: `schedule --add --folder … --script-only` exits 0,
+  writes the script and prints "Nothing was installed";
+  `schedule --list` exits 0 and reports no schedule in this
+  VM's crontab; `schedule --remove` with nothing scheduled
+  exits 1 and says so; `--add` without `--folder` exits 2;
+  `--add` with `--time 99:99` exits 2; bare `schedule` exits 2.
+- GUI wrappers (headless): `gui.schedule_list()` exits 0 and
+  reports no schedule; `gui.create_schedule()` exits 0, writes
+  the script and prints "Nothing was installed".
+
+### 15.4 GUI (gui.py) — logic only, window not opened
+
+No display was available, as in sections 10, 13.6 and 14.3.
+The new headless wrappers (`preview_takeout`,
+`apply_takeout`, `preview_changes`, `schedule_list`,
+`create_schedule`) all return exit code 0 and behave as the
+CLI does: `preview_takeout` plans the Takeout moves,
+`preview_changes` shows the diff, `schedule_list` reports no
+schedule, `create_schedule` writes the script without
+installing anything. The new buttons ("Takeout (preview)",
+"What's changed", "Schedule") and the Takeout Apply path
+exist in `OrganiserApp`; the window itself was not opened
+here, as it needs a display.
+
+## Bugs found and fixed during v1.3 testing
+
+1. The `schedule --add --script-only` test asserted `--apply`
+   did not appear in the command output — but the output
+   itself says "(no --apply anywhere in the script or the
+   schedule)", so the check failed on the explanatory text.
+   Not a tool bug: the test now asserts on the generated
+   script file instead (the script and the cron/schtasks
+   command are what must never contain `--apply`).
+2. `SNAPSHOT_EXCLUDE` was first placed before
+   `DEFAULT_TAGS_FILE` was defined, which would have raised
+   `NameError` at import. Fixed by defining the set after
+   `DEFAULT_TAGS_FILE`.
+
+## 16. v1.4.0 — health check + broken shortcuts (tested 2026-12-07, Python 3.12.3, Pillow 10.2.0)
+
+Test script: `/tmp/test_v14.py` (not in the repo — it creates its
+own sample folders under `test-data/`, which is git-ignored, and
+removes them afterwards). **54 checks, all PASS** after one fix
+(see "Bugs found" below). The original sections 1–12 were
+spot-checked again (`report` still shows 14 files on the sample,
+`organise` dry-run still plans 14 moves, `duplicates` still finds
+2 groups).
+
+### 16.1 Health check
+
+Thresholds tested directly on `drive_status()` (1 GB = 1024³):
+
+- 20 GB free of 100 GB → PASS; 50 GB of 100 GB → PASS.
+- 12 GB free of 100 GB → WARN (below 15 GB); 24 GB free of
+  200 GB → WARN (below 15%, even though over 15 GB).
+- 9 GB free of 100 GB → FAIL (below 10 GB); 9 GB free of
+  200 GB → FAIL (below 10%). 0 total → FAIL.
+
+On a test folder (a 5,000 B file in `big/`, a 2 B file in
+`small/`, one empty folder, a 100 B `.exe` with a 2001 mtime):
+
+- `build_health_data()` reports 3 files, 5,102 B total, biggest
+  folder `big` (5,000 B), 1 empty folder, the old installer
+  listed, uptime known (not "unknown") on this Linux machine,
+  drives including `/`, every drive status PASS/WARN/FAIL,
+  overall status present, and 5 Windows checks with
+  CrystalDiskInfo first (SMART is pointed at, not read).
+- CLI: `health` exits 0 and prints the overall status and the
+  biggest folders; `--export health.json` writes valid JSON
+  (`total_files: 3`); `--export health.txt --format text`
+  writes a text report; a missing folder exits 2.
+
+### 16.2 Broken shortcuts
+
+The test builds real Shell Link files with a minimal
+hand-written builder (76-byte header + LinkInfo with a
+LocalBasePath, ANSI and Unicode variants), plus `.url` files:
+
+- `parse_lnk_target()` returns the target for ANSI and
+  Unicode links, and `None` for a junk file and an empty file.
+- `parse_url_target()` returns the `URL=` value, and `None`
+  when there is no `URL=` line.
+- `find_shortcuts()` on a folder with 8 shortcuts reports:
+  good ANSI and good Unicode links "ok", an absolute and a
+  relative broken link "broken", junk and empty links
+  "unknown", a web `.url` "web", and a `.url` with no URL
+  "unknown".
+- CLI dry-run moves nothing and creates no
+  `_broken-shortcuts/` folder; `--apply` moves exactly the
+  2 broken shortcuts there, leaves the good / unknown / web
+  shortcuts in place, and a second run does not re-report
+  the moved ones.
+- Tagging a broken shortcut before `--apply`, then
+  `tag find`, returns the `_broken-shortcuts/` path — the
+  tag followed the move. `undo --apply` restores the broken
+  shortcut to the top level.
+- A missing folder exits 2.
+
+### 16.3 GUI (gui.py) — logic only, window not opened
+
+No display was available, as in sections 10, 13.6, 14.3 and
+15.4. The new headless wrappers (`health_folder`,
+`export_health`, `preview_shortcuts`, `apply_shortcuts`) all
+return exit code 0 and behave as the CLI does:
+`health_folder` reports the folder, `preview_shortcuts`
+is a dry-run, `apply_shortcuts` moves the broken shortcuts.
+The new buttons ("Health check", "Broken shortcuts") and
+the shortcuts Apply path exist in `OrganiserApp`; the window
+itself was not opened here, as it needs a display.
+
+## Bugs found and fixed during v1.4 testing
+
+1. The Unicode `.lnk` parser searched for the UTF-16
+   terminator `b"\x00\x00"` anywhere in the bytes. The
+   trailing `\x00` of the last character plus the first
+   `\x00` of the terminator looks like one, so the last
+   character was chopped off ("real.txt" → "real.tx").
+   Fixed: the terminator is now searched for only on
+   2-byte boundaries from the start of the Unicode string.
+2. The test itself first expected 7 shortcuts in the test
+   folder, which actually holds 8 (good, good-unicode,
+   broken, broken-relative, junk, empty, web, bad-url).
+   Not a tool bug — the expectation was corrected to 8.
+
+## Limitations added in v1.4.0
+
+- `health` does not read SMART itself and never runs `sfc`,
+  DISM or the Windows Memory Diagnostic — it lists them for
+  the user to run, because they need Admin rights, a reboot,
+  or 10–30 minutes. Uptime on macOS is "unknown" (no
+  `/proc/uptime`). On Linux the drives checked come from
+  `/proc/mounts`; a mount not listed there is not checked.
+- `shortcuts` parses `.lnk` targets from the LinkInfo block
+  only: a shortcut whose target is a shell namespace item
+  (e.g. a Control Panel item) rather than a file path has
+  no usable LocalBasePath and is reported "unknown". A
+  shortcut to a disconnected network drive is reported
+  "broken" even though the target may return when the drive
+  reconnects — check the target before applying. On Linux,
+  a shortcut pointing at a Windows path is reported
+  "broken" because that path does not exist here.
+
+## Limitations added in v1.3.0
+
+- `takeout` reads the JSON sidecars but never moves them, so
+  after sorting they stay in the export folder while the
+  photos move — keep the export folder until the sidecars are
+  no longer needed. `-edited` files keep their `-edited`
+  name; `rename --strip-copies` cleans up `(1)` suffixes
+  afterwards. The tool does not download from Google Photos —
+  the Takeout export must be downloaded and unzipped first.
+- `changes` reports new, moved and deleted files only — a file
+  edited in place (same path, changed content) is not
+  reported. Moved detection needs the MD5, so files over
+  100 MB (stored without a hash) show as deleted + new
+  instead of moved. The snapshot is per folder; moving the
+  whole folder still works (paths are relative).
+- `schedule` on Windows generates the schtasks command but it
+  was not run end-to-end from this Linux machine — if
+  `schtasks /create` fails on the PC, run the printed command
+  in an administrator Command Prompt. The cron entry is
+  marked with a `# file-organiser weekly preview` comment so
+  `--remove` and a second `--add` can find it; other crontab
+  entries are left alone. The scheduled report overwrites the
+  same report file each week. The generated script file
+  itself shows up once as a new file in `changes` (it is a
+  real file in the folder); only the weekly report file is
+  excluded from snapshots.

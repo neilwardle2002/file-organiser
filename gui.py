@@ -10,10 +10,25 @@ captured and shown in the results area.
 Safety — same rules as the command-line tool:
   * Preview / dry-run is the default. Nothing is moved until you
     press Apply, and Apply asks for confirmation first.
-  * Files are never deleted. Extra duplicate copies are moved to
-    a _duplicates/ folder.
+  * Files are never deleted — except by Purge, which only ever
+    deletes files inside _similar/ and _duplicates/ older than
+    the days you set, only after a preview and a confirmation.
+    Extra duplicate copies are moved to a _duplicates/ folder.
   * The Apply button is only enabled after an Organise or
     Duplicates preview, and only applies that previewed action.
+    (The same rule covers the Sort, Similar, Empty folders,
+    Rename, Undo, Takeout and Purge previews.)
+  * "What's changed" reports new / moved / deleted files since
+    the last snapshot (first press creates the snapshot).
+    "Schedule" shows the current weekly preview schedule and
+    creates a ready-made script for it — preview/report only,
+    nothing is installed until you run the command shown.
+  * "Health check" is read-only: disk space per drive, biggest
+    folders, uptime, and the Windows checks to run yourself
+    (CrystalDiskInfo for SMART, sfc, DISM, Memory Diagnostic).
+    "Broken shortcuts" previews .lnk / .url shortcuts whose
+    target is gone; Apply moves only the broken ones to
+    _broken-shortcuts/.
 
 Run:
   python3 gui.py
@@ -166,6 +181,98 @@ def apply_undo(folder: str) -> tuple[int, str]:
     return run_cli(["undo", folder, "--apply"])
 
 
+def compare_pairs(folder: str, source: str = "both") -> list:
+    """Comparable image groups in a folder (structured, not text).
+
+    Returns organiser.find_compare_pairs() output: a list of
+    {"kind", "reason", "members": [Path, ...]}. Headless-safe —
+    no window or display is needed; thumbnails are only made
+    inside the Compare window itself, when it is opened.
+    """
+    return organiser.find_compare_pairs(Path(folder).resolve(), source)
+
+
+def compare_details(path: str) -> dict:
+    """Name / size / date / dimensions for one image (headless-safe)."""
+    return organiser.image_details(Path(path))
+
+
+def compare_keep(folder: str, keep: str, other: str,
+                 holding: str = "_similar") -> tuple[int, str]:
+    """Keep one file, move the other to _similar/_duplicates/."""
+    return run_cli(["compare", folder, "--keep", keep, "--move", other,
+                    "--holding", holding, "--apply"])
+
+
+def preview_takeout(folder: str, mode: str = "all") -> tuple[int, str]:
+    """Dry-run preview of sorting a Google Photos Takeout export."""
+    return run_cli(["takeout", folder, "--mode", mode])
+
+
+def apply_takeout(folder: str, mode: str = "all") -> tuple[int, str]:
+    """Actually sort a Takeout export (re-plans first)."""
+    return run_cli(["takeout", folder, "--mode", mode, "--apply"])
+
+
+def preview_changes(folder: str) -> tuple[int, str]:
+    """Report what changed since the folder's last snapshot.
+
+    First run creates the snapshot (.organiser-snapshot.json in
+    the folder) instead of reporting changes.
+    """
+    return run_cli(["changes", folder])
+
+
+def schedule_list() -> tuple[int, str]:
+    """Show the current weekly preview schedule, if any."""
+    return run_cli(["schedule", "--list"])
+
+
+def create_schedule(folder: str) -> tuple[int, str]:
+    """Generate the weekly preview script for a folder.
+
+    Script-only: it writes the .bat / .sh and prints the
+    schtasks / cron command, but does not install anything —
+    the user runs the command shown (or the script) themselves.
+    """
+    return run_cli(["schedule", "--add", "--folder", folder,
+                    "--script-only"])
+
+
+def health_folder(folder: str) -> tuple[int, str]:
+    """Read-only health check for a folder (and its drives)."""
+    return run_cli(["health", folder])
+
+
+def export_health(folder: str, out: str) -> tuple[int, str]:
+    """Export the health check as JSON to `out`."""
+    return run_cli(["health", folder, "--export", out])
+
+
+def preview_shortcuts(folder: str) -> tuple[int, str]:
+    """Dry-run preview of broken shortcuts in a folder."""
+    return run_cli(["shortcuts", folder])
+
+
+def apply_shortcuts(folder: str) -> tuple[int, str]:
+    """Move broken shortcuts to _broken-shortcuts/ (never delete)."""
+    return run_cli(["shortcuts", folder, "--apply"])
+
+
+def preview_purge(folder: str, days: int = 30) -> tuple[int, str]:
+    """Dry-run preview of purging old quarantined files."""
+    return run_cli(["purge", folder, "--days", str(days)])
+
+
+def apply_purge(folder: str, days: int = 30) -> tuple[int, str]:
+    """Permanently delete quarantined files older than `days`.
+
+    Only ever called after the GUI has shown the preview and
+    asked for confirmation — this is the tool's only deletion.
+    """
+    return run_cli(["purge", folder, "--days", str(days), "--apply"])
+
+
 GUI_CONFIG_FILE = Path.home() / ".file-organiser.json"
 
 
@@ -212,6 +319,169 @@ def validate_folder(folder: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Side-by-side comparison window
+# ---------------------------------------------------------------------------
+
+def make_thumbnail(path: str, max_px: int = 320):
+    """A Tk PhotoImage thumbnail for `path`, or None.
+
+    Returns None (never raises) when Pillow is missing, the file
+    cannot be opened, or there is no display — the window then
+    falls back to filenames/details only. Callers must keep a
+    reference to the returned image or Tk will drop it.
+    """
+    # PhotoImage needs a Tk root; without one (headless) do not
+    # even try — PIL would create a half-built image whose
+    # destructor then complains on stderr.
+    if tk._default_root is None:
+        return None
+    try:
+        from PIL import Image, ImageTk
+        with Image.open(path) as img:
+            img.thumbnail((max_px, max_px))
+            return ImageTk.PhotoImage(img.copy())
+    except Exception:
+        return None
+
+
+class CompareWindow:
+    """Show one comparable group at a time, side by side.
+
+    Left and right each show a thumbnail (when Pillow and a
+    display are available) plus name, size, date taken/modified
+    and dimensions. "Keep left" keeps the left file where it is
+    and moves the right file to _similar/ (similar pairs) or
+    _duplicates/ (exact duplicates); "Keep right" does the
+    opposite. Nothing is ever permanently deleted here. The
+    window is only created when a display exists; all the
+    decision logic lives in organiser.compare / gui.compare_keep,
+    so headless tests cover it without opening a window.
+    """
+
+    def __init__(self, parent: tk.Tk, folder: str, pairs: list):
+        self.folder = folder
+        self.pairs = pairs
+        self.index = 0
+        self.images = []  # keep PhotoImage refs alive
+        self.win = tk.Toplevel(parent)
+        self.win.title("Compare images — keep one")
+        self.win.geometry("720x560")
+        self.title_var = tk.StringVar()
+        tk.Label(self.win, textvariable=self.title_var,
+                 font=("TkDefaultFont", 11, "bold")).pack(pady=5)
+        self.frames = tk.Frame(self.win)
+        self.frames.pack(fill="both", expand=True, padx=10)
+        self.left = self._side_frame(self.frames, "Left")
+        self.right = self._side_frame(self.frames, "Right")
+        self.left.pack(side="left", fill="both", expand=True, padx=5)
+        self.right.pack(side="right", fill="both", expand=True, padx=5)
+        btns = tk.Frame(self.win)
+        btns.pack(pady=10)
+        tk.Button(btns, text="Keep left",
+                  command=lambda: self.keep("left")).pack(side="left", padx=5)
+        tk.Button(btns, text="Keep right",
+                  command=lambda: self.keep("right")).pack(side="left", padx=5)
+        tk.Button(btns, text="Skip this pair",
+                  command=self.next_pair).pack(side="left", padx=5)
+        tk.Button(btns, text="Close",
+                  command=self.win.destroy).pack(side="left", padx=5)
+        self.status_var = tk.StringVar()
+        tk.Label(self.win, textvariable=self.status_var, anchor="w",
+                 relief="sunken").pack(fill="x", padx=10, pady=(0, 10))
+        self.show_pair()
+
+    def _side_frame(self, parent, label: str):
+        frame = tk.LabelFrame(parent, text=label)
+        img_label = tk.Label(frame, text="(no preview)")
+        img_label.pack(pady=5)
+        details_var = tk.StringVar()
+        tk.Label(frame, textvariable=details_var, justify="left",
+                 wraplength=300).pack(pady=5)
+        frame.img_label = img_label  # type: ignore[attr-defined]
+        frame.details_var = details_var  # type: ignore[attr-defined]
+        return frame
+
+    def _fill_side(self, frame, path: Path) -> None:
+        details = organiser.image_details(path)
+        thumb = make_thumbnail(str(path))
+        self.images.append(thumb)
+        if thumb is not None:
+            frame.img_label.config(image=thumb, text="")
+        else:
+            frame.img_label.config(
+                image="", text="(preview unavailable — no Pillow / display)")
+        dims = details["dimensions"] or "dimensions unknown"
+        frame.details_var.set(
+            f"{details['name']}\n"
+            f"Size: {details['size']}\n"
+            f"Date: {details['date']} ({details['date_source']})\n"
+            f"Dimensions: {dims}\n"
+            f"Modified: {details['modified']}")
+
+    def show_pair(self) -> None:
+        if self.index >= len(self.pairs):
+            self.title_var.set("No more pairs to compare.")
+            self.status_var.set("Done — all pairs reviewed.")
+            return
+        pair = self.pairs[self.index]
+        members = pair["members"]
+        self.title_var.set(
+            f"Pair {self.index + 1} of {len(self.pairs)} "
+            f"[{pair['kind']}: {pair['reason']}] — "
+            f"{len(members)} file(s)")
+        self._fill_side(self.left, members[0])
+        if len(members) > 1:
+            self._fill_side(self.right, members[1])
+        else:
+            self.right.details_var.set("(only one file in this group)")
+        self.status_var.set(
+            "Choose the one to keep — the other moves to "
+            "_similar/ or _duplicates/, it is not deleted.")
+
+    def keep(self, side: str) -> None:
+        if self.index >= len(self.pairs):
+            return
+        pair = self.pairs[self.index]
+        members = pair["members"]
+        if len(members) < 2:
+            self.next_pair()
+            return
+        keep_path, other_path = (members[0], members[1]) if side == "left" \
+            else (members[1], members[0])
+        holding = "_duplicates" if pair["kind"] == "duplicate" else "_similar"
+        code, out = compare_keep(self.folder, str(keep_path),
+                                 str(other_path), holding)
+        self.status_var.set(out.strip().splitlines()[-1]
+                            if out.strip() else f"Kept {keep_path.name}.")
+        # If the group had more than 2 members, the remaining
+        # members stay in the group for a further comparison.
+        remaining = [m for m in members if m != other_path]
+        if len(remaining) >= 2:
+            self.pairs[self.index] = {**pair, "members": remaining}
+            self.show_pair()
+        else:
+            self.next_pair()
+
+    def next_pair(self) -> None:
+        self.index += 1
+        self.show_pair()
+
+
+def open_compare_window(parent: tk.Tk, folder: str) -> str:
+    """Open the side-by-side window for a folder, or say why not.
+
+    Returns a short status string (shown in the main window).
+    Headless callers should use compare_pairs() instead — this
+    function needs a display, and raises TclError without one.
+    """
+    pairs = compare_pairs(folder)
+    if not pairs:
+        return "No comparable pairs found — run Similar / Duplicates first."
+    CompareWindow(parent, folder, pairs)
+    return f"Comparing {len(pairs)} group(s) side by side."
+
+
+# ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
 
@@ -227,6 +497,7 @@ class OrganiserApp:
         self.pending_action: str | None = None
         self.pending_folder: str = ""
         self.pending_mode: str = "all"
+        self.pending_days: int = 30
 
         # -- Folder row ------------------------------------------------
         folder_frame = tk.Frame(root)
@@ -309,6 +580,46 @@ class OrganiserApp:
                   command=self.on_export_report).pack(side="left", padx=2)
         tk.Button(more_frame, text="Undo (preview)",
                   command=self.on_undo_preview).pack(side="left", padx=2)
+        tk.Button(more_frame, text="Compare side-by-side",
+                  command=self.on_compare).pack(side="left", padx=2)
+
+        # -- Takeout / changes / schedule --------------------------------
+        v13_frame = tk.Frame(root)
+        v13_frame.pack(fill="x", padx=10, pady=5)
+        tk.Button(v13_frame, text="Takeout (preview)",
+                  command=self.on_takeout_preview).pack(side="left", padx=2)
+        tk.Button(v13_frame, text="What's changed",
+                  command=self.on_changes).pack(side="left", padx=2)
+        tk.Button(v13_frame, text="Schedule",
+                  command=self.on_schedule).pack(side="left", padx=2)
+
+        # -- Health check / broken shortcuts ---------------------------
+        v14_frame = tk.Frame(root)
+        v14_frame.pack(fill="x", padx=10, pady=5)
+        tk.Button(v14_frame, text="Health check",
+                  command=self.on_health).pack(side="left", padx=2)
+        tk.Button(v14_frame, text="Broken shortcuts",
+                  command=self.on_shortcuts_preview).pack(side="left", padx=2)
+        tk.Label(v14_frame,
+                 text="Health is read-only — it never runs repairs. "
+                 "Broken shortcuts move to _broken-shortcuts/, never deleted.",
+                 fg="grey").pack(side="left", padx=5)
+
+        # -- Purge / retention -----------------------------------------
+        purge_frame = tk.Frame(root)
+        purge_frame.pack(fill="x", padx=10, pady=5)
+        tk.Label(purge_frame,
+                 text="Purge quarantine older than:").pack(side="left", padx=2)
+        self.purge_days_var = tk.StringVar(value="30")
+        tk.Entry(purge_frame, textvariable=self.purge_days_var,
+                 width=5).pack(side="left", padx=2)
+        tk.Label(purge_frame, text="days").pack(side="left", padx=2)
+        tk.Button(purge_frame, text="Purge (preview)",
+                  command=self.on_purge_preview).pack(side="left", padx=5)
+        tk.Label(purge_frame,
+                 text="Only _similar/ and _duplicates/; nothing is "
+                 "deleted until you press Apply and confirm.",
+                 fg="grey").pack(side="left", padx=5)
 
         # -- Results area -----------------------------------------------
         tk.Label(root, text="Preview / results:").pack(
@@ -515,12 +826,101 @@ class OrganiserApp:
         self.show(out, "Undo preview — nothing moved. Press Apply to undo these moves.")
         self.set_pending("undo", folder)
 
+    def on_takeout_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = preview_takeout(folder)
+        self.show(out, "Takeout preview — nothing moved. Press Apply to sort the export.")
+        self.set_pending("takeout", folder)
+
+    def on_changes(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = preview_changes(folder)
+        self.show(out, "What's changed — first run creates a snapshot; run again later to see changes.")
+        self.set_pending(None, "")
+
+    def on_health(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = health_folder(folder)
+        self.show(out, "Health check done — read-only, nothing was changed.")
+        self.set_pending(None, "")
+
+    def on_shortcuts_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, out = preview_shortcuts(folder)
+        self.show(out, "Broken shortcuts preview — nothing moved. Press Apply to move broken ones to _broken-shortcuts/.")
+        self.set_pending("shortcuts", folder)
+
+    def on_schedule(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        _code, listed = schedule_list()
+        _code, created = create_schedule(folder)
+        self.show(listed + "\n" + created,
+                  "Weekly preview script created — run the command shown to install it.")
+        self.set_pending(None, "")
+
+    def on_compare(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        try:
+            status = open_compare_window(self.root, folder)
+        except tk.TclError:
+            status = ("Compare window needs a display — use "
+                      "`compare` on the command line instead.")
+        self.show(status + "\n", status)
+        self.set_pending(None, "")
+
+    def _purge_days(self) -> int | None:
+        try:
+            days = int(self.purge_days_var.get().strip())
+        except ValueError:
+            messagebox.showwarning(
+                "File Organiser",
+                "Purge days must be a whole number, e.g. 30.")
+            return None
+        if days < 0:
+            messagebox.showwarning(
+                "File Organiser",
+                "Purge days must be 0 or more.")
+            return None
+        return days
+
+    def on_purge_preview(self) -> None:
+        folder = self.need_folder()
+        if folder is None:
+            return
+        days = self._purge_days()
+        if days is None:
+            return
+        _code, out = preview_purge(folder, days)
+        self.show(out, f"Purge preview ({days} days) — nothing deleted. "
+                       "Press Apply and confirm to delete these files.")
+        self.pending_days = days
+        self.set_pending("purge", folder)
+
     def on_apply(self) -> None:
         if not self.pending_action:
             return
         action = self.pending_action
         folder = self.pending_folder
         questions = {
+            "purge": ("PERMANENTLY DELETE the files shown in the Purge "
+                      "preview?\n\nThese are files in _similar/ and "
+                      "_duplicates/ older than "
+                      f"{getattr(self, 'pending_days', 30)} days. "
+                      "Deleted files cannot be recovered and cannot be "
+                      "undone.\n\nOnly files inside those two folders "
+                      "are ever deleted."),
             "organise": ("Move the files shown in the Organise preview?\n\n"
                          "Photos go to Photos/YYYY/MM/ and other files to "
                          "their type folders. Nothing is deleted."),
@@ -542,6 +942,17 @@ class OrganiserApp:
                       "Nothing else is deleted."),
             "undo": ("Move the files back to where they were, as shown in "
                      "the Undo preview?"),
+            "takeout": ("Sort the Google Photos Takeout export shown in "
+                        "the preview into Photos/YYYY/MM/ (and Videos/ "
+                        "for videos), using the Takeout JSON sidecars "
+                        "for the taken dates?\n\nThe JSON sidecars and "
+                        "archive_browser.html stay where they are. "
+                        "Nothing is deleted."),
+            "shortcuts": ("Move the broken shortcuts shown in the preview "
+                          "to _broken-shortcuts/?\n\nOnly shortcuts whose "
+                          "target no longer exists are moved. Shortcuts "
+                          "with an unknown target are listed, not moved. "
+                          "Nothing is deleted."),
         }
         question = questions.get(action, "Apply this preview?")
         if not messagebox.askyesno("Apply — are you sure?", question):
@@ -555,6 +966,10 @@ class OrganiserApp:
             "similar": apply_similar,
             "empty": apply_empty_folders,
             "undo": apply_undo,
+            "takeout": apply_takeout,
+            "shortcuts": apply_shortcuts,
+            "purge": lambda f: apply_purge(
+                f, getattr(self, "pending_days", 30)),
         }
         _code, out = runners[action](folder)
         self.show(out, "Applied.")
