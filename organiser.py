@@ -42,6 +42,14 @@ Usage:
   python3 organiser.py undo <path> [--apply]
   python3 organiser.py compare <path> [--source similar|duplicates|both]
                                      [--keep FILE --move FILE ...] [--apply]
+  python3 organiser.py gallery <path>   # list photos for the thumbnail gallery
+  python3 organiser.py drive-photos [--show] [--link PATH] [--open]
+                                     # link a local Google Drive photos folder,
+                                     # or open Google Photos / Drive in a browser
+  python3 organiser.py viewer <path> [--mode compare|browse]
+                                     # list the pairs the Photo viewer
+                                     # would step through; --keep/--move
+                                     # [--apply] makes a keep decision
   python3 organiser.py purge <path> [--days N] [--apply]
   python3 organiser.py takeout <path> [--apply]
   python3 organiser.py changes <path> [--since DATE|LAST] [--update]
@@ -50,6 +58,12 @@ Usage:
   python3 organiser.py schedule --remove
   python3 organiser.py health <path> [--export FILE]
   python3 organiser.py shortcuts <path> [--apply]
+  python3 organiser.py repair <path> [--apply] [--archive DIR]
+  python3 organiser.py zerobyte <path> [--apply]
+  python3 organiser.py longpaths <path>
+  python3 organiser.py dates <path> [--apply] [--restore]
+  python3 organiser.py dupfolders <path>
+  python3 organiser.py manifest <path> [--export FILE]
 
 Run `python3 organiser.py --help` or
 `python3 organiser.py <command> --help` for details.
@@ -60,17 +74,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from functools import lru_cache
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import webbrowser
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.7.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -275,6 +291,42 @@ def md5_of(path: Path, chunk: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _partial_md5(path: Path, n: int = 65536) -> str:
+    """MD5 of the first `n` bytes only — a cheap pre-filter.
+
+    Two files with different first chunks cannot be identical,
+    so duplicates only needs a full MD5 when the size *and*
+    the first chunk match. Files smaller than `n` are hashed
+    in full here, which is exactly their MD5.
+    """
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        h.update(f.read(n))
+    return h.hexdigest()
+
+
+def scan_files(root: Path, include_hidden: bool = False):
+    """One walk of a folder: [(path, size_bytes, mtime), ...].
+
+    Many commands used to walk the same folder separately —
+    report, health and repair each walked it five or more
+    times, stat-ing every file on each pass. A single scan
+    does one walk and one stat per file, and the result can
+    be handed to the find_* helpers (their optional `_scan`
+    argument) so a whole report costs one walk, not five.
+    The list is in walk order; callers sort it if they need
+    a stable order.
+    """
+    out = []
+    for p in walk_files(root, include_hidden=include_hidden):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append((p, st.st_size, st.st_mtime))
+    return out
+
+
 def is_hidden(path: Path) -> bool:
     return any(part.startswith(".") for part in path.parts)
 
@@ -378,11 +430,22 @@ def apply_moves(plans, root: Path, log_kind: str = "move"):
     moved, skipped, done = 0, 0, []
     for src, dest, kind in plans:
         try:
-            dest = unique_dest(dest)
-            if dest.exists() and md5_of(src) == md5_of(dest):
-                print(f"  skip (identical copy already there): {src.name}")
-                skipped += 1
-                continue
+            # Check for an identical copy *before* unique_dest():
+            # unique_dest() returns a (1), (2), ... name when the
+            # destination exists, so checking afterwards could
+            # never see the existing file — the identical-copy
+            # skip was dead code. Size first (cheap), then MD5.
+            if dest.exists() and dest.is_file():
+                try:
+                    if (src.stat().st_size == dest.stat().st_size
+                            and md5_of(src) == md5_of(dest)):
+                        print(f"  skip (identical copy already there): "
+                              f"{src.name}")
+                        skipped += 1
+                        continue
+                except OSError:
+                    pass
+                dest = unique_dest(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
             done.append((src, dest, kind))
@@ -453,13 +516,18 @@ def repair_stale_tag_paths(store: Path) -> int:
         return 0
     base = store.parent
     repaired = 0
+    # One index of filename -> files, built in a single walk,
+    # instead of one rglob() per stale entry (O(stale * files)).
+    by_name = {}
+    for q in base.rglob("*"):
+        if q.is_file() and not q.is_symlink():
+            by_name.setdefault(q.name, []).append(q)
     for key in list(data):
         p = Path(key)
         if p.exists():
             continue
         # Same filename somewhere under the store's folder?
-        matches = [q for q in base.rglob(p.name)
-                   if q.is_file() and not q.is_symlink()]
+        matches = by_name.get(p.name, [])
         if len(matches) == 1:
             data[str(matches[0].resolve())] = data.pop(key)
             repaired += 1
@@ -509,7 +577,12 @@ def _exif_datetime_stdlib(path: Path):
     simply returns None instead of raising.
     """
     try:
-        data = path.read_bytes()
+        # EXIF lives in the APP1 segment near the start of a
+        # JPEG — reading the whole file (which could be tens
+        # of MB) just for a date is wasteful. 1 MB is far more
+        # than any real EXIF header needs.
+        with path.open("rb") as f:
+            data = f.read(1024 * 1024)
     except OSError:
         return None
     if len(data) < 4 or data[:2] != b"\xff\xd8":
@@ -585,6 +658,29 @@ def filename_date(name: str):
         return None
 
 
+@lru_cache(maxsize=8192)
+def _photo_date_cached(path_str: str, size: int, mtime: float):
+    """photo_date() with the result cached.
+
+    The cache key includes the file's size and modified time,
+    so a file that changes (new size or new mtime) is never
+    served a stale date. This matters because one run of
+    `report` used to read the EXIF of every photo three or
+    four times — once for the totals, once for similar, once
+    for compare/gallery — and EXIF reads are the slowest
+    part of a photo scan. Pillow is imported lazily inside
+    _exif_datetime_pillow, so this adds no import cost.
+    """
+    path = Path(path_str)
+    taken = _exif_datetime_pillow(path) or _exif_datetime_stdlib(path)
+    if taken:
+        return taken, "exif"
+    taken = filename_date(path.name)
+    if taken:
+        return taken, "filename"
+    return datetime.fromtimestamp(mtime).date(), "modified"
+
+
 def photo_date(path: Path):
     """Return (taken_date, source) for a photo.
 
@@ -593,14 +689,12 @@ def photo_date(path: Path):
     modification date is used as a last resort, and the photo
     counts as "undated" in reports.
     """
-    taken = _exif_datetime_pillow(path) or _exif_datetime_stdlib(path)
-    if taken:
-        return taken, "exif"
-    taken = filename_date(path.name)
-    if taken:
-        return taken, "filename"
-    mtime = datetime.fromtimestamp(path.stat().st_mtime).date()
-    return mtime, "modified"
+    # A missing file still raises OSError, as before — callers
+    # (image_details) rely on that to report "missing".
+    st = path.stat()
+    return _photo_date_cached(str(path), st.st_size, st.st_mtime)
+
+
 
 
 def is_photo(path: Path) -> bool:
@@ -920,35 +1014,53 @@ def cmd_takeout(args) -> int:
 # duplicates
 # ---------------------------------------------------------------------------
 
-def find_duplicate_groups(root: Path, min_size: int, include_hidden: bool):
-    """Group files by (size, MD5); return groups with 2+ members."""
+def find_duplicate_groups(root: Path, min_size: int, include_hidden: bool,
+                          _scan=None):
+    """Group files by (size, MD5); return groups with 2+ members.
+
+    Two-stage hashing: files are grouped by size first, then
+    by the MD5 of their first 64 KB — only files that match
+    on both get a full MD5. On a folder of large files that
+    share a size but differ in content, that avoids reading
+    every file in full. `_scan` (from scan_files()) lets a
+    caller that already walked the folder — report, health —
+    reuse the walk instead of walking again.
+    """
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
     by_size = defaultdict(list)
-    for p in walk_files(root, include_hidden=include_hidden):
+    for p, size, mtime in _scan:
         # Don't treat the holding folders as a source of new groups.
         if "_duplicates" in p.parts or "_similar" in p.parts:
             continue
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
         if size >= min_size:
-            by_size[size].append(p)
+            by_size[size].append((p, mtime))
 
     groups = []
-    for size, paths in by_size.items():
-        if len(paths) < 2:
+    for size, entries in by_size.items():
+        if len(entries) < 2:
             continue
-        by_hash = defaultdict(list)
-        for p in paths:
+        by_partial = defaultdict(list)
+        for p, mtime in entries:
             try:
-                by_hash[md5_of(p)].append(p)
+                by_partial[_partial_md5(p)].append((p, mtime))
             except OSError:
                 continue
-        for h, members in by_hash.items():
-            if len(members) > 1:
-                # Keep the earliest-modified copy; move the rest.
-                members.sort(key=lambda p: (p.stat().st_mtime, str(p)))
-                groups.append({"hash": h, "size": size, "members": members})
+        for _partial, partial_members in by_partial.items():
+            if len(partial_members) < 2:
+                continue
+            by_hash = defaultdict(list)
+            for p, mtime in partial_members:
+                try:
+                    by_hash[md5_of(p)].append((p, mtime))
+                except OSError:
+                    continue
+            for h, members in by_hash.items():
+                if len(members) > 1:
+                    # Keep the earliest-modified copy; move the rest.
+                    members.sort(key=lambda pm: (pm[1], str(pm[0])))
+                    groups.append({"hash": h, "size": size,
+                                   "members": [p for p, _m in members]})
     # Biggest waste first.
     groups.sort(key=lambda g: g["size"] * (len(g["members"]) - 1), reverse=True)
     return groups
@@ -1153,7 +1265,11 @@ def cmd_tag(args) -> int:
 def _jpeg_dimensions(path: Path):
     """(width, height) of a JPEG from its SOF marker, stdlib only."""
     try:
-        data = path.read_bytes()
+        # The SOF marker is near the start; 64 KB is plenty.
+        # Reading a whole multi-MB photo just for its size
+        # was the old behaviour.
+        with path.open("rb") as f:
+            data = f.read(65536)
     except OSError:
         return None
     i = 2
@@ -1176,7 +1292,8 @@ def _jpeg_dimensions(path: Path):
 
 def _png_dimensions(path: Path):
     try:
-        data = path.read_bytes()
+        with path.open("rb") as f:
+            data = f.read(24)
     except OSError:
         return None
     if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -1185,14 +1302,10 @@ def _png_dimensions(path: Path):
     return None
 
 
-def image_brightness(path: Path):
-    """Return (mean_brightness 0-255, stddev) for an image, or None.
-
-    With Pillow installed this is a real pixel measurement (mean
-    and spread of the greyscale values). Without Pillow it falls
-    back to a crude file-level heuristic and returns None, so
-    dark/blank detection is simply skipped — never guessed.
-    """
+@lru_cache(maxsize=4096)
+def _image_brightness_cached(path_str: str, size: int, mtime: float):
+    """Pixel brightness, cached by (path, size, mtime)."""
+    path = Path(path_str)
     try:
         from PIL import Image
     except ImportError:
@@ -1211,8 +1324,68 @@ def image_brightness(path: Path):
     return mean, var ** 0.5
 
 
+def image_brightness(path: Path):
+    """Return (mean_brightness 0-255, stddev) for an image, or None.
+
+    With Pillow installed this is a real pixel measurement (mean
+    and spread of the greyscale values). Without Pillow it falls
+    back to a crude file-level heuristic and returns None, so
+    dark/blank detection is simply skipped — never guessed.
+    The result is cached by (path, size, mtime): `similar`,
+    `report` and `compare` used to decode the same photo
+    three times in one run.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return _image_brightness_cached(str(path), st.st_size, st.st_mtime)
+
+
+@lru_cache(maxsize=8192)
+def _image_dimensions_cached(path_str: str, size: int, mtime: float):
+    """(width, height) for an image, cached by (path, size, mtime).
+
+    Pillow first, else the stdlib JPEG/PNG readers, else None.
+    Used by image_details(), so gallery / compare / viewer
+    no longer re-open the same image on every pass.
+    """
+    path = Path(path_str)
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            return img.size
+    except Exception:
+        return _jpeg_dimensions(path) or _png_dimensions(path)
+
+
+def _size_clusters(members_with_sizes):
+    """Split [(path, size)] into clusters whose sizes are within 20%.
+
+    The old code dropped a whole burst if any two photos in it
+    differed in size by more than 20% — so a burst of a 100 KB
+    shot, a 105 KB shot and a 500 KB shot produced no group at
+    all, even though the first two are clearly a pair. Now the
+    burst is split by size (smallest first, a new cluster when
+    a file is over 20% bigger than the cluster's smallest) and
+    each cluster of 2+ is a group.
+    """
+    ordered = sorted(members_with_sizes, key=lambda ps: ps[1])
+    clusters, current, base = [], [], None
+    for p, size in ordered:
+        if current and size > max(1, base) * 1.2:
+            clusters.append(current)
+            current, base = [], size
+        if not current:
+            base = size
+        current.append(p)
+    if current:
+        clusters.append(current)
+    return [c for c in clusters if len(c) >= 2]
+
+
 def find_similar_groups(root: Path, within_seconds: int = 2,
-                        include_hidden: bool = False):
+                        include_hidden: bool = False, _scan=None):
     """Group photos that are probably near-duplicates.
 
     Returns a list of groups, each {"reason": ..., "members": [...]}:
@@ -1229,42 +1402,34 @@ def find_similar_groups(root: Path, within_seconds: int = 2,
     review, and --apply only moves flagged files to _similar/,
     never deletes them.
     """
-    photos = [p for p in walk_files(root, include_hidden=include_hidden)
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    photos = [(p, size, mtime) for p, size, mtime in _scan
               if is_photo(p) and "_duplicates" not in p.parts
               and "_similar" not in p.parts]
     groups = []
 
     # Same-time groups: same date+time window, similar size.
-    timed = []
-    for p in photos:
-        try:
-            taken, _src = photo_date(p)
-            # photo_date only gives a date; use mtime for seconds.
-            ts = p.stat().st_mtime
-            timed.append((ts, p))
-        except OSError:
-            continue
-    timed.sort()
+    # photo_date() is cached, so the EXIF read here is the same
+    # one report/compare already did — it is not re-read.
+    timed = sorted((mtime, p, size) for p, size, mtime in photos)
     current = []
-    for ts, p in timed:
+    for ts, p, size in timed:
         if current and ts - current[-1][0] <= within_seconds:
-            current.append((ts, p))
+            current.append((ts, p, size))
         else:
             if len(current) > 1:
-                members = [q for _, q in current]
-                sizes = [q.stat().st_size for q in members]
-                if sizes and max(sizes) <= max(1, min(sizes)) * 1.2:
+                for members in _size_clusters(
+                        [(q, s) for _, q, s in current]):
                     groups.append({"reason": "same-time",
                                    "members": members})
-            current = [(ts, p)]
+            current = [(ts, p, size)]
     if len(current) > 1:
-        members = [q for _, q in current]
-        sizes = [q.stat().st_size for q in members]
-        if sizes and max(sizes) <= max(1, min(sizes)) * 1.2:
+        for members in _size_clusters([(q, s) for _, q, s in current]):
             groups.append({"reason": "same-time", "members": members})
 
     # Dark / blank / tiny, per file.
-    for p in photos:
+    for p, size, mtime in photos:
         stats = image_brightness(p)
         if stats is not None:
             mean, std = stats
@@ -1272,10 +1437,6 @@ def find_similar_groups(root: Path, within_seconds: int = 2,
                 groups.append({"reason": "dark", "members": [p]})
             elif std < 5:
                 groups.append({"reason": "blank", "members": [p]})
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
         if size < 2048:
             dims = _jpeg_dimensions(p) or _png_dimensions(p)
             if dims and dims[0] < 100 and dims[1] < 100:
@@ -1331,29 +1492,45 @@ def cmd_similar(args) -> int:
 # empty folders / large files / old installers
 # ---------------------------------------------------------------------------
 
-def find_empty_dirs(root: Path, include_hidden: bool = False):
+def find_empty_dirs(root: Path, include_hidden: bool = False,
+                    _scan=None):
     """Return directories under root that contain no files at all.
 
     A folder counts as empty only by file count (never by a
     rounded size): it must have no files in itself or in any
     subfolder. The root itself is never listed.
+
+    One walk, not one walk per folder: the old code re-walked
+    every folder's whole subtree to check it, so a folder
+    with hundreds of subfolders cost hundreds of walks
+    (O(directories x files)). Now a single os.walk records
+    every directory and every directory that holds a file
+    (or has a descendant that does); the rest are empty.
     """
-    empties = []
+    all_dirs = []
+    with_files = set()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         d = Path(dirpath)
         if d == root:
+            if filenames:
+                with_files.add(d)
             continue
         if not include_hidden and any(part.startswith(".")
                                       for part in d.relative_to(root).parts):
+            dirnames[:] = []
             continue
-        # Any file anywhere under here?
-        has_file = False
-        for _dp, _dn, fn in os.walk(d, followlinks=False):
-            if fn:
-                has_file = True
-                break
-        if not has_file:
-            empties.append(d)
+        dirnames[:] = [
+            x for x in dirnames
+            if include_hidden or not x.startswith(".")]
+        all_dirs.append(d)
+        if filenames:
+            # This folder, and every ancestor up to root, holds a file.
+            with_files.add(d)
+            parent = d.parent
+            while parent != root and parent not in with_files:
+                with_files.add(parent)
+                parent = parent.parent
+    empties = [d for d in all_dirs if d not in with_files]
     # Only list the outermost empty folders (a parent of an empty
     # folder is empty too — listing both is noise).
     outermost = []
@@ -1403,32 +1580,23 @@ def cmd_empty(args) -> int:
     return 0
 
 
-def find_large_files(root: Path, min_size: int, include_hidden: bool):
-    files = []
-    for p in walk_files(root, include_hidden=include_hidden):
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
-        if size >= min_size:
-            files.append((size, p))
+def find_large_files(root: Path, min_size: int, include_hidden: bool,
+                     _scan=None):
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    files = [(size, p) for p, size, _mtime in _scan if size >= min_size]
     files.sort(reverse=True)
     return files
 
 
 def find_old_installers(root: Path, older_days: int,
-                        include_hidden: bool):
+                        include_hidden: bool, _scan=None):
     """Installer files (.exe/.msi/...) older than older_days."""
     cutoff = datetime.now().timestamp() - older_days * 86400
-    found = []
-    for p in walk_files(root, include_hidden=include_hidden):
-        if p.suffix.lower() not in INSTALLER_EXTS:
-            continue
-        try:
-            if p.stat().st_mtime < cutoff:
-                found.append(p)
-        except OSError:
-            continue
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    found = [p for p, _size, mtime in _scan
+             if p.suffix.lower() in INSTALLER_EXTS and mtime < cutoff]
     found.sort(key=lambda p: str(p))
     return found
 
@@ -1443,6 +1611,22 @@ def cmd_large(args) -> int:
           f"{len(large)}")
     for size, p in large[:args.top]:
         print(f"  {human_size(size):>10}  {p.relative_to(root)}")
+    if large:
+        # Where the space actually goes, by file type — so a
+        # folder full of 200 MB videos reads differently from
+        # one full of 200 MB installers.
+        by_ext = {}
+        for size, p in large:
+            entry = by_ext.setdefault(p.suffix.lower() or "(no extension)",
+                                      {"files": 0, "size_bytes": 0})
+            entry["files"] += 1
+            entry["size_bytes"] += size
+        print("  By file type (large files only):")
+        for ext, entry in sorted(by_ext.items(),
+                                 key=lambda kv: kv[1]["size_bytes"],
+                                 reverse=True):
+            print(f"    {human_size(entry['size_bytes']):>10}  "
+                  f"{entry['files']:>6} file(s)  {ext}")
     if args.installers:
         old = find_old_installers(root, args.older_than,
                                   args.include_hidden)
@@ -1563,34 +1747,40 @@ def format_uptime(seconds) -> str:
 
 
 def find_biggest_folders(root: Path, top: int = 10,
-                         include_hidden: bool = False) -> list:
+                         include_hidden: bool = False,
+                         _scan=None) -> list:
     """Top-level folders under root, by total size, biggest first.
 
-    Returns [{"path", "size_bytes", "size", "files"}]. Loose files
-    sitting directly in root are grouped as "(top level)". Files
-    are counted with walk_files(), so symlinks and (by default)
-    hidden files are excluded, exactly as in `report`.
+    Returns [{"path", "size_bytes", "size", "files",
+    "share_percent"}] — share_percent is the folder's share
+    of the total size, so Neil can see at a glance whether
+    one folder is, say, 80% of the whole drive. Loose files
+    sitting directly in root are grouped as "(top level)".
+    Files are counted with walk_files(), so symlinks and (by
+    default) hidden files are excluded, exactly as in `report`.
     """
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
     totals = {}
-    for p in walk_files(root, include_hidden=include_hidden):
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
+    grand_total = 0
+    for p, size, _mtime in _scan:
+        grand_total += size
         rel = p.relative_to(root)
         key = rel.parts[0] if len(rel.parts) > 1 else "(top level)"
         entry = totals.setdefault(key, {"size_bytes": 0, "files": 0})
         entry["size_bytes"] += size
         entry["files"] += 1
     out = [{"path": name, "size_bytes": v["size_bytes"],
-            "size": human_size(v["size_bytes"]), "files": v["files"]}
+            "size": human_size(v["size_bytes"]), "files": v["files"],
+            "share_percent": round(100 * v["size_bytes"] / grand_total, 1)
+            if grand_total else 0.0}
            for name, v in totals.items()]
     out.sort(key=lambda d: d["size_bytes"], reverse=True)
     return out[:top]
 
 
 def build_health_data(root: Path, include_hidden: bool = False,
-                      top: int = 10) -> dict:
+                      top: int = 10, _scan=None) -> dict:
     """Collect health-check data as a dict (also used for --export).
 
     Disk space per drive, biggest folders, largest files, old
@@ -1613,19 +1803,20 @@ def build_health_data(root: Path, include_hidden: bool = False,
             "free_percent": round(100 * free / total, 1) if total else 0,
             "status": drive_status(free, total),
         })
-    files = list(walk_files(root, include_hidden=include_hidden))
-    total_size = 0
-    largest = []
-    for p in files:
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
-        total_size += size
-        largest.append((size, str(p.relative_to(root))))
-    largest.sort(key=lambda r: r[0], reverse=True)
+    # One scan for everything below: the old code walked the
+    # folder separately for the file list, the biggest folders,
+    # the empty folders and the old installers — four walks
+    # and four stats per file.
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    files = [p for p, _s, _m in _scan]
+    total_size = sum(size for _p, size, _m in _scan)
+    largest = sorted(((size, str(p.relative_to(root)))
+                      for p, size, _m in _scan),
+                     key=lambda r: r[0], reverse=True)
     empties = find_empty_dirs(root, include_hidden)
-    installers = find_old_installers(root, 180, include_hidden)
+    installers = find_old_installers(root, 180, include_hidden,
+                                     _scan=_scan)
     uptime = system_uptime_seconds()
     if any(d["status"] == "FAIL" for d in drives):
         overall = "FAIL"
@@ -1640,7 +1831,8 @@ def build_health_data(root: Path, include_hidden: bool = False,
         "total_files": len(files),
         "total_size_bytes": total_size,
         "total_size": human_size(total_size),
-        "biggest_folders": find_biggest_folders(root, top, include_hidden),
+        "biggest_folders": find_biggest_folders(root, top, include_hidden,
+                                               _scan=_scan),
         "largest_files": [{"size_bytes": s, "size": human_size(s),
                            "path": p} for s, p in largest[:top]],
         "empty_folders": len(empties),
@@ -1673,7 +1865,8 @@ def cmd_health(args) -> int:
     print(f"  Uptime: {data['uptime']}")
     print(f"  Biggest folders (top {min(args.top, len(data['biggest_folders']))}):")
     for f in data["biggest_folders"]:
-        print(f"    {f['size']:>10}  {f['files']:>6} file(s)  {f['path']}")
+        print(f"    {f['size']:>10}  {f['files']:>6} file(s)  "
+              f"{f.get('share_percent', 0):>5}%  {f['path']}")
     print(f"  Largest files (top {min(args.top, len(data['largest_files']))}):")
     for item in data["largest_files"]:
         print(f"    {item['size']:>10}  {item['path']}")
@@ -1725,7 +1918,11 @@ def parse_lnk_target(path: Path):
     that as "unknown target" rather than guessing.
     """
     try:
-        data = path.read_bytes()
+        # LinkInfo is near the start; 64 KB is plenty, and a
+        # shortcut file is small anyway — but read capped, not
+        # the whole file, in case one is oddly large.
+        with path.open("rb") as f:
+            data = f.read(65536)
     except OSError:
         return None
     if len(data) < 76 or data[:4] != b"\x4c\x00\x00\x00":
@@ -1906,6 +2103,635 @@ def cmd_shortcuts(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Advanced — fixer & useful tools (v1.6.0)
+# ---------------------------------------------------------------------------
+# Every command here follows the tool's safety style: preview
+# first (dry-run is the default), nothing is moved or changed
+# without --apply plus, in the GUI, a confirmation, and moves
+# are logged so `undo` can put them back. The one thing this
+# section deliberately does NOT do is run Windows system
+# repairs by itself: sfc, DISM, chkdsk and the Memory Diagnostic
+# need Admin rights, can take 10-30+ minutes, can ask for a
+# reboot, and can change system files — so `repair` and the GUI
+# "Windows repair commands" window only show the exact command,
+# what it does and what it needs, and Neil runs it himself,
+# on purpose, from his own Admin prompt. Nothing here ever runs
+# in the background or on a timer.
+
+# Windows system repairs the tool points at but never runs.
+# Each entry: (name, exact command / how to run it, what it
+# does, what it needs).
+REPAIR_GUIDE = [
+    ("SMART / drive health",
+     "CrystalDiskInfo (free — download from crystalmark.info)",
+     "Checks each drive's SMART status, temperature and health.",
+     "Needs Admin. Just opens a window — nothing is changed."),
+    ("System files",
+     "sfc /scannow",
+     "Scans Windows system files and repairs the broken ones.",
+     "Admin Command Prompt. Takes 10-30 minutes. Do not close it."),
+    ("Windows image",
+     "DISM /Online /Cleanup-Image /RestoreHealth",
+     "Repairs the Windows image sfc uses. Only needed if sfc "
+     "reports problems it cannot fix.",
+     "Admin Command Prompt. Takes 10-30 minutes, needs internet."),
+    ("Drive errors",
+     "chkdsk C: /f",
+     "Checks a drive for file-system errors and fixes them. "
+     "Use the drive letter that has the problem (C:, D:, E:).",
+     "Admin Command Prompt. May ask to run at the next restart."),
+    ("Memory",
+     "mdsched",
+     "Windows Memory Diagnostic — tests the RAM for faults.",
+     "Needs a restart. Takes 5-10 minutes."),
+    ("Drivers / Windows Update",
+     "Settings > Windows Update > Check for updates",
+     "Installs driver and Windows updates, which fix a lot of "
+     "odd hardware and stability problems.",
+     "Needs Admin for some updates. Restart if it asks."),
+]
+
+DATE_FIXES_LOG_NAME = ".organiser-date-fixes.json"
+# Log of date fixes: {"time", "path", "old_mtime", "new_mtime"}.
+# `dates --restore` reads it and puts the old dates back.
+
+MANIFEST_HASH_LIMIT = 100 * 1024 * 1024
+# Files over this size are listed in a manifest without an MD5
+# (same 100 MB limit as snapshots): they can still be listed
+# and checked by size, but not fingerprinted.
+
+LONG_PATH_WARN = 240
+# Windows paths over 260 characters break many programs, so
+# anything over 240 is flagged early, while there is still
+# room to shorten a folder name.
+ILLEGAL_WINDOWS_CHARS = set('<>:"/\\|?*')
+
+
+def find_zero_byte_files(root: Path, include_hidden: bool = False,
+                         _scan=None):
+    """Files of exactly 0 bytes under root (never deletes them)."""
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    found = [p for p, size, _m in _scan
+             if size == 0 and p.relative_to(root).parts[0] not in (
+                 "_zero-byte", "_duplicates", "_similar",
+                 "_broken-shortcuts")]
+    found.sort(key=lambda p: str(p))
+    return found
+
+
+def cmd_zerobyte(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    found = find_zero_byte_files(root, args.include_hidden)
+    print(f"Zero-byte files in {root}: {len(found)}")
+    if not found:
+        print("None found — nothing to move.")
+        return 0
+    total = 0
+    for p in found:
+        print(f"  {p.relative_to(root)}")
+    if not args.apply:
+        print("\nDry-run only — nothing was moved. Re-run with "
+              "--apply to move these files to _zero-byte/ (never "
+              "deleted, logged so `undo` can put them back). "
+              "Check first: some programs use a 0-byte file as a "
+              "placeholder, so only move files you recognise.")
+        return 0
+    dest_dir = root / "_zero-byte"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    plans = [(p, dest_dir / p.name, "zero-byte") for p in found]
+    moved, skipped, done = apply_moves(plans, root)
+    if done:
+        append_undo_log(undo_log_path(root), done)
+        update_tags_for_moves(root / DEFAULT_TAGS_FILE, done)
+        print(f"Moves logged to {UNDO_LOG_NAME} — "
+              f"run `undo {root}` to restore them.")
+    print(f"\nMoved {moved} zero-byte file(s) to {dest_dir}, "
+          f"skipped {skipped}. Nothing was deleted.")
+    return 0
+
+
+def check_long_path(path: Path, root: Path):
+    """Why a path is a problem on Windows, or None if it is fine.
+
+    Returns a short reason: a path over LONG_PATH_WARN
+    characters, a filename with a character Windows forbids
+    (< > : " / \\ | ? * or a control character), or a name
+    ending in a space or a full stop (Windows trims those
+    silently, so the file can seem to vanish).
+    """
+    # Callers pass absolute paths under an already-resolved
+    # root, so str(path) is the full path — resolve() here
+    # cost a syscall per file for no extra information.
+    full = str(path)
+    if len(full) > LONG_PATH_WARN:
+        return (f"path is {len(full)} characters "
+                f"(Windows breaks over 260)")
+    name = path.name
+    bad = sorted({c for c in name if c in ILLEGAL_WINDOWS_CHARS
+                  or ord(c) < 32})
+    if bad:
+        return f"name contains {''.join(bad)!r} — Windows forbids it"
+    if name.endswith((" ", ".")):
+        return "name ends with a space or full stop — Windows trims it"
+    return None
+
+
+def suggest_short_name(path: Path, root: Path) -> str:
+    """A safe shorter name for a too-long / banned-char path.
+
+    Only a suggestion — nothing is renamed. Illegal Windows
+    characters (and control characters) become "_", a trailing
+    space or full stop is trimmed, and if the full path is
+    still over LONG_PATH_WARN the stem is shortened so the
+    whole path fits, keeping the extension.
+    """
+    name = "".join("_" if c in ILLEGAL_WINDOWS_CHARS or ord(c) < 32
+                   else c for c in path.name)
+    name = name.rstrip(" .")
+    stem, suffix = Path(name).stem, Path(name).suffix
+    if not stem:
+        stem = "file"
+    full_len = len(str(path.parent)) + 1 + len(stem) + len(suffix)
+    if full_len > LONG_PATH_WARN:
+        keep = max(10, len(stem) - (full_len - LONG_PATH_WARN))
+        stem = stem[:keep].rstrip(" ._-") or "file"
+    return stem + suffix
+
+
+def suggest_short_path(path: Path, root: Path) -> str:
+    """A suggested shorter *path* for a too-long path.
+
+    Shortening the filename alone cannot fix a path that is
+    long because its folders are long, so when the path is
+    still over LONG_PATH_WARN after the filename is shortened,
+    the longest folder names under `root` are trimmed too
+    (never below 8 characters, never the root itself, never
+    the extension). Only a suggestion — nothing is renamed.
+    """
+    rel = path.relative_to(root)
+    parts = list(rel.parts)
+    parts[-1] = suggest_short_name(path, root)
+    total = len(str(root)) + 1 + sum(len(p) + 1 for p in parts) - 1
+    while total > LONG_PATH_WARN:
+        # Trim the longest trimmable component (a folder, or
+        # the filename stem) by exactly the excess.
+        excess = total - LONG_PATH_WARN
+        candidates = [(i, len(p)) for i, p in enumerate(parts)
+                      if len(p) > 8]
+        if not candidates:
+            break
+        i, _length = max(candidates, key=lambda iv: iv[1])
+        stem, suffix = Path(parts[i]).stem, Path(parts[i]).suffix
+        cut = min(excess, len(stem) - 8)
+        if cut <= 0:
+            break
+        stem = stem[:len(stem) - cut].rstrip(" ._-") or "folder"
+        parts[i] = stem + suffix
+        total -= cut
+    return str(root / Path(*parts))
+
+
+def find_long_paths(root: Path, include_hidden: bool = False,
+                    _scan=None):
+    """Files whose path or name would break on Windows.
+
+    Returns [{"path", "reason", "suggested_name",
+    "suggested_path"}]. Read-only: this command only lists
+    problems and a suggested shorter name — it never renames
+    anything, because renaming a file a program still expects
+    can break the program. Shorten a folder name, or use
+    `rename`, by hand.
+    """
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    found = []
+    for p, _size, _mtime in _scan:
+        reason = check_long_path(p, root)
+        if reason:
+            suggested = suggest_short_name(p, root)
+            found.append({"path": p, "reason": reason,
+                          "suggested_name": suggested,
+                          "suggested_path": suggest_short_path(p, root)})
+    found.sort(key=lambda d: str(d["path"]))
+    return found
+
+
+def cmd_longpaths(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    found = find_long_paths(root, args.include_hidden)
+    print(f"Files with a too-long path or a Windows-banned name "
+          f"in {root}: {len(found)}")
+    if not found:
+        print("None found — every path fits Windows.")
+        return 0
+    for d in found:
+        print(f"  {d['path'].relative_to(root)} — {d['reason']}")
+        print(f"    suggested name: {d['suggested_name']}")
+        if d["suggested_path"] != str(d["path"].parent / d["suggested_name"]):
+            print(f"    suggested path: {d['suggested_path']}")
+    print("\nRead-only check — nothing was renamed. To fix one, "
+          "shorten a folder name or rename the file yourself "
+          "(the suggested name above is a safe starting point); "
+          "the file itself is fine, only its name or path is "
+          "too long for Windows.")
+    return 0
+
+
+def find_wrong_dates(root: Path, include_hidden: bool = False,
+                     _scan=None):
+    """Files whose date looks wrong, with the date it should be.
+
+    Returns [{"path", "mtime", "taken", "source", "reason"}]:
+    * a photo/video whose taken date (Takeout JSON sidecar
+      first, then EXIF, else the date in its filename) is
+      more than a day away from its modified date — usually
+      a file copied or restored with the wrong date stamped
+      on it;
+    * any file whose modified date is before 1980 (e.g. the
+      1903 and 1970 dates that turn up in old photo libraries)
+      or in the future (over a day ahead, or over a year ahead).
+    "taken" is None when no better date is known — those files
+    are listed so Neil can judge them, but `dates --apply`
+    leaves them alone.
+    """
+    now = datetime.now()
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    found = []
+    for p, _size, mtime_ts in _scan:
+        mtime = datetime.fromtimestamp(mtime_ts)
+        mdate = mtime.date()
+        taken, source = None, None
+        if is_photo(p):
+            # takeout_date() falls back to photo_date(), so a
+            # photo with no sidecar behaves exactly as before —
+            # but a Takeout photo now gets its sidecar date,
+            # which is the real taken date Google stripped.
+            taken, source = takeout_date(p)
+        elif is_video(p):
+            taken, source = takeout_video_date(p)
+        reason = None
+        if mdate.year < 1980:
+            reason = (f"modified date is {mdate} — before 1980, "
+                      "almost certainly wrong")
+        elif mtime > now.replace(microsecond=0) and \
+                (mtime - now).days > 365:
+            reason = f"modified date is {mdate} — over a year ahead"
+        elif mtime > now.replace(microsecond=0) and \
+                (mtime - now).total_seconds() > 86400:
+            reason = f"modified date is {mdate} — in the future"
+        elif taken is not None and source in ("exif", "filename",
+                                              "takeout-json") \
+                and abs((taken - mdate).days) > 1:
+            reason = (f"taken date is {taken} ({source}), but the "
+                      f"file says modified {mdate}")
+        if reason:
+            found.append({"path": p, "mtime": mdate, "taken": taken,
+                          "source": source, "reason": reason})
+    found.sort(key=lambda d: str(d["path"]))
+    return found
+
+
+def _date_fixes_log_path(root: Path) -> Path:
+    return root / DATE_FIXES_LOG_NAME
+
+
+def _load_date_fixes(root: Path) -> list:
+    log = _date_fixes_log_path(root)
+    if not log.exists():
+        return []
+    try:
+        data = json.loads(log.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def cmd_dates(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    if args.restore:
+        entries = _load_date_fixes(root)
+        if not entries:
+            print(f"No date fixes recorded in "
+                  f"{DATE_FIXES_LOG_NAME} — nothing to restore.")
+            return 0
+        restored, skipped = 0, 0
+        for e in entries:
+            p = Path(e["path"])
+            if not p.is_file():
+                print(f"  skip (gone now): {e['path']}")
+                skipped += 1
+                continue
+            try:
+                old = datetime.fromisoformat(e["old_mtime"])
+                os.utime(p, (old.timestamp(), old.timestamp()))
+                restored += 1
+            except (OSError, ValueError) as exc:
+                print(f"  ERROR restoring {e['path']}: {exc}",
+                      file=sys.stderr)
+                skipped += 1
+        print(f"\nRestored {restored} file date(s), skipped {skipped}.")
+        return 0
+    found = find_wrong_dates(root, args.include_hidden)
+    fixable = [d for d in found if d["taken"] is not None]
+    print(f"Files with a wrong-looking date in {root}: {len(found)} "
+          f"({len(fixable)} can be fixed from the photo's own date)")
+    if not found:
+        print("None found — every date looks sensible.")
+        return 0
+    for d in found:
+        fix = (f" -> fix to {d['taken']}" if d["taken"] is not None
+               else " (no better date known — left alone)")
+        print(f"  {d['path'].relative_to(root)} — {d['reason']}{fix}")
+    if not args.apply:
+        print("\nDry-run only — no dates were changed. Re-run with "
+              "--apply to set the modified date of the fixable "
+              "files to their taken date (noon on that day). The "
+              "old dates are saved to "
+              f"{DATE_FIXES_LOG_NAME}, and `dates --restore` puts "
+              "them back. File contents are never touched.")
+        return 0
+    entries = _load_date_fixes(root)
+    now_text = datetime.now().isoformat(timespec="seconds")
+    fixed, skipped = 0, 0
+    for d in fixable:
+        try:
+            old_ts = d["path"].stat().st_mtime
+            new_dt = datetime(d["taken"].year, d["taken"].month,
+                              d["taken"].day, 12, 0, 0)
+            os.utime(d["path"], (new_dt.timestamp(),
+                                 new_dt.timestamp()))
+            entries.append({
+                "time": now_text, "path": str(d["path"]),
+                "old_mtime": datetime.fromtimestamp(old_ts).isoformat(
+                    timespec="seconds"),
+                "new_mtime": new_dt.isoformat(timespec="seconds")})
+            fixed += 1
+        except OSError as e:
+            print(f"  ERROR fixing {d['path']}: {e}", file=sys.stderr)
+            skipped += 1
+    if fixed:
+        _date_fixes_log_path(root).write_text(
+            json.dumps(entries, indent=2), encoding="utf-8")
+    print(f"\nFixed {fixed} file date(s), skipped {skipped}. "
+          f"Old dates saved to {DATE_FIXES_LOG_NAME} — run "
+          f"`dates --restore` to put them back.")
+    return 0
+
+
+def find_duplicate_folder_names(root: Path, include_hidden: bool = False,
+                                _scan=None):
+    """Folder names that appear in two or more places.
+
+    Returns [{"name", "folders": [{"path", "files", "size_bytes",
+    "size"}], "shared_filenames": [...], "same_size_and_count":
+    bool}] — only names used by 2+ folders, biggest group
+    first. "shared_filenames" are filenames that appear in
+    every folder with that name (up to 5 shown) — a quick
+    hint that the contents may overlap; "same_size_and_count"
+    is True when every folder has the same file count and
+    total size, which is worth a hash-check before any merge.
+    A shared name is still not proof the contents match (two
+    "Photos" folders can hold quite different things), so
+    this is a pointer for Neil to look at, not a merge —
+    nothing is ever moved or merged by this command.
+
+    One scan, not one walk per folder: the old code walked
+    every folder separately to count its files, so a folder
+    with many same-named folders cost many walks.
+    """
+    if _scan is None:
+        _scan = scan_files(root, include_hidden)
+    groups = defaultdict(list)
+    for dirpath, dirnames, _filenames in os.walk(root, followlinks=False):
+        d = Path(dirpath)
+        if d == root:
+            continue
+        rel = d.relative_to(root)
+        if not include_hidden and any(part.startswith(".")
+                                      for part in rel.parts):
+            continue
+        dirnames[:] = [x for x in dirnames
+                       if include_hidden or not x.startswith(".")]
+        groups[d.name.lower()].append(d)
+    # Per-folder file counts, sizes and filenames, from the
+    # single scan: a file counts towards every ancestor
+    # folder under root (its own folder and parents above it).
+    per_dir = defaultdict(lambda: {"files": 0, "size_bytes": 0,
+                                   "names": set()})
+    for p, size, _mtime in _scan:
+        parent = p.parent
+        while parent != root and parent.is_relative_to(root):
+            entry = per_dir[parent]
+            entry["files"] += 1
+            entry["size_bytes"] += size
+            entry["names"].add(p.name)
+            parent = parent.parent
+    out = []
+    for name, dirs in groups.items():
+        if len(dirs) < 2:
+            continue
+        folders = []
+        for d in sorted(dirs):
+            entry = per_dir.get(d, {"files": 0, "size_bytes": 0,
+                                    "names": set()})
+            folders.append({"path": d, "files": entry["files"],
+                            "size_bytes": entry["size_bytes"],
+                            "size": human_size(entry["size_bytes"])})
+        folders.sort(key=lambda f: f["size_bytes"], reverse=True)
+        name_sets = [per_dir.get(d, {"names": set()})["names"]
+                     for d in dirs]
+        shared = sorted(set.intersection(*name_sets)) if name_sets else []
+        same = len({(f["files"], f["size_bytes"]) for f in folders}) == 1
+        out.append({"name": name, "folders": folders,
+                    "shared_filenames": shared[:5],
+                    "shared_filename_count": len(shared),
+                    "same_size_and_count": same})
+    out.sort(key=lambda g: sum(f["size_bytes"] for f in g["folders"]),
+             reverse=True)
+    return out
+
+
+def cmd_dupfolders(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    groups = find_duplicate_folder_names(root, args.include_hidden)
+    print(f"Folder names used in more than one place in {root}: "
+          f"{len(groups)}")
+    if not groups:
+        print("None found — every folder name is used once.")
+        return 0
+    for g in groups:
+        print(f"  {g['name']!r} — {len(g['folders'])} places:")
+        for f in g["folders"]:
+            print(f"    {f['size']:>10}  {f['files']:>6} file(s)  "
+                  f"{f['path'].relative_to(root)}")
+        if g.get("same_size_and_count"):
+            print("    Same file count and total size in every place — "
+                  "worth hash-checking before any merge.")
+        if g.get("shared_filename_count"):
+            shared = ", ".join(g["shared_filenames"])
+            more = (f" (and {g['shared_filename_count'] - len(g['shared_filenames'])} more)"
+                    if g["shared_filename_count"] > len(g["shared_filenames"]) else "")
+            print(f"    Filenames in every place ({g['shared_filename_count']}): "
+                  f"{shared}{more}")
+    print("\nRead-only check — nothing was moved or merged. A shared "
+          "name does not mean the contents match, so check inside "
+          "each folder before deciding what belongs where.")
+    return 0
+
+
+def build_manifest(root: Path, include_hidden: bool = False) -> dict:
+    """A backup manifest for a folder: every file, its size,
+    modified date and MD5 fingerprint (files over 100 MB are
+    listed with no hash, same limit as snapshots). Read-only —
+    it only reads files and writes the manifest file itself.
+    """
+    files = []
+    total = 0
+    for p, size, mtime_ts in scan_files(root, include_hidden):
+        mtime = datetime.fromtimestamp(mtime_ts).isoformat(
+            timespec="seconds")
+        total += size
+        digest = None
+        if size <= MANIFEST_HASH_LIMIT:
+            try:
+                digest = md5_of(p)
+            except OSError:
+                digest = None
+        files.append({"path": str(p.relative_to(root)),
+                      "size_bytes": size, "size": human_size(size),
+                      "modified": mtime, "md5": digest})
+    files.sort(key=lambda f: f["path"])
+    return {"created": datetime.now().isoformat(timespec="seconds"),
+            "root": str(root), "total_files": len(files),
+            "total_size_bytes": total, "total_size": human_size(total),
+            "files": files}
+
+
+def cmd_manifest(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    out = Path(args.export) if args.export else \
+        root / "organiser-manifest.json"
+    data = build_manifest(root, args.include_hidden)
+    out.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    print(f"Backup manifest for {root}: {data['total_files']} files, "
+          f"{data['total_size']} in total.")
+    print(f"Saved to {out} — keep it with the backup. If files go "
+          "missing later, compare sizes and MD5s against this list "
+          "to see exactly what changed.")
+    return 0
+
+
+def cmd_repair(args) -> int:
+    """Guided repair: fix what `health` found, step by step.
+
+    Preview first. With --apply it does only the safe fixes:
+    remove verified-empty folders, move broken shortcuts to
+    _broken-shortcuts/, and move old installers (180 days or
+    older) to an archive folder (default <folder>/_archive/,
+    never deleted). Every move is logged for `undo`. Windows
+    system repairs (sfc, DISM, chkdsk, Memory Diagnostic,
+    CrystalDiskInfo) are listed with their exact command and
+    what they need — this tool never runs them.
+    """
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    # build_health_data already scans once; reuse that scan
+    # for the other checks instead of walking the folder
+    # again for each of them.
+    _scan = scan_files(root, args.include_hidden)
+    data = build_health_data(root, args.include_hidden, _scan=_scan)
+    print(f"Repair guide for {root} — health overall: "
+          f"{data['overall_status']}")
+    for d in data["drives"]:
+        print(f"  [{d['status']:4}] {d['drive']} — {d['free']} free "
+              f"of {d['total']} ({d['free_percent']}% free)")
+    empties = find_empty_dirs(root, args.include_hidden)
+    broken = [d for d in find_shortcuts(root, args.include_hidden)
+              if d["status"] == "broken"]
+    installers = find_old_installers(root, 180, args.include_hidden,
+                                     _scan=_scan)
+    zeroes = find_zero_byte_files(root, args.include_hidden, _scan=_scan)
+    archive = Path(args.archive) if args.archive else root / "_archive"
+    print(f"\nSafe fixes this tool can do (preview first, nothing "
+          f"is deleted):")
+    print(f"  Empty folders to remove: {len(empties)}")
+    for d in empties:
+        print(f"    {d.relative_to(root)}")
+    print(f"  Broken shortcuts to move to _broken-shortcuts/: "
+          f"{len(broken)}")
+    for d in broken:
+        print(f"    {d['path'].relative_to(root)}")
+    print(f"  Old installers (180 days or older) to move to "
+          f"{archive}: {len(installers)}")
+    for p in installers:
+        print(f"    {p.relative_to(root)}")
+    print(f"  Zero-byte files (listed only — move them with "
+          f"`zerobyte --apply` after checking them): {len(zeroes)}")
+    for p in zeroes:
+        print(f"    {p.relative_to(root)}")
+    print("\nWindows system repairs — this tool does NOT run these. "
+          "Run them yourself, on purpose, from an Admin prompt:")
+    for name, command, does, needs in REPAIR_GUIDE:
+        print(f"  {name}: {command}")
+        print(f"    {does} {needs}")
+    if not args.apply:
+        print("\nDry-run only — nothing was fixed. Re-run with "
+              "--apply to do the safe fixes above (empty folders "
+              "removed, broken shortcuts moved, old installers "
+              "moved to the archive folder). The Windows repairs "
+              "above are never run by this tool.")
+        return 0
+    # --apply: safe fixes only, each re-verified at the time.
+    removed, skipped = 0, 0
+    for d in empties:
+        try:
+            if any(p.is_file() for p in d.rglob("*")):
+                skipped += 1
+                continue
+            shutil.rmtree(d)
+            removed += 1
+        except OSError as e:
+            print(f"  ERROR removing {d}: {e}", file=sys.stderr)
+            skipped += 1
+    plans = [(d["path"], root / BROKEN_SHORTCUTS_DIR / d["path"].name,
+              "broken-shortcut") for d in broken]
+    plans += [(p, archive / p.name, "archive-installer")
+              for p in installers]
+    moved, mskipped, done = apply_moves(plans, root)
+    if done:
+        append_undo_log(undo_log_path(root), done)
+        update_tags_for_moves(root / DEFAULT_TAGS_FILE, done)
+        print(f"Moves logged to {UNDO_LOG_NAME} — "
+              f"run `undo {root}` to restore them.")
+    print(f"\nFixed: removed {removed} empty folder(s) (skipped "
+          f"{skipped}), moved {moved} file(s) (skipped {mskipped}) "
+          f"— broken shortcuts to {BROKEN_SHORTCUTS_DIR}/, old "
+          f"installers to {archive}/. Nothing was deleted, and no "
+          f"Windows system repair was run.")
+    return 0
+
+
+
+# ---------------------------------------------------------------------------
 # sort — sort a Downloads-style folder in one go (PC tidy categories)
 # ---------------------------------------------------------------------------
 
@@ -1957,9 +2783,11 @@ def plan_sort(root: Path, dest_root: Path, include_hidden: bool):
             continue
         if src.name in ("organiser.py", UNDO_LOG_NAME, DEFAULT_TAGS_FILE):
             continue
+        # One stat per file, not two (the old code stat-ed
+        # separately for size and for mtime).
+        _st = src.stat()
         dest_rel = sort_destination(src.name, src.suffix.lower(),
-                                    src.stat().st_size,
-                                    src.stat().st_mtime)
+                                    _st.st_size, _st.st_mtime)
         if dest_rel is None:
             # Fall back to the generic type folders.
             folder = EXT_TO_FOLDER.get(src.suffix.lower(), "Other")
@@ -2092,6 +2920,12 @@ def cmd_content(args) -> int:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
+        # Lower the whole text once and check it first: the old
+        # code lower-cased every line of every file, even files
+        # that did not contain the word at all.
+        hay_text = text if args.case_sensitive else text.lower()
+        if needle not in hay_text:
+            continue
         for i, line in enumerate(text.splitlines(), 1):
             hay = line if args.case_sensitive else line.lower()
             if needle in hay:
@@ -2189,12 +3023,15 @@ def image_details(path: Path) -> dict:
             taken, source = None, "missing"
     else:
         taken, source = (mtime.date() if mtime else None), "modified"
+    # Dimensions are cached by (path, size, mtime) — the old
+    # code re-opened the image with Pillow on every call, and
+    # gallery / compare / viewer call this for the same photo
+    # several times in one run.
     dims = None
     try:
-        from PIL import Image
-        with Image.open(path) as img:
-            dims = img.size  # (width, height)
-    except Exception:
+        st = path.stat()
+        dims = _image_dimensions_cached(str(path), st.st_size, st.st_mtime)
+    except OSError:
         dims = _jpeg_dimensions(path) or _png_dimensions(path)
     return {
         "path": str(path),
@@ -2255,6 +3092,43 @@ def plan_compare_keep(root: Path, keep: Path, others, holding: str):
     return plans
 
 
+def _do_compare_keep(root: Path, keep: Path, others, holding: str,
+                     apply: bool) -> int:
+    """Shared keep action for `compare` and `viewer`.
+
+    Prints the plan; with apply=True moves the other file(s)
+    to the holding folder, logs the move(s) for `undo` and
+    updates tags. Returns 0 on success, 2 on a bad holding
+    folder. Nothing is ever deleted here — the other file(s)
+    are only moved to quarantine.
+    """
+    try:
+        plans = plan_compare_keep(root, keep, others, holding)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    if not plans:
+        print("Nothing to move — the --move file(s) are the kept file.")
+        return 0
+    print(f"Keeping: {keep}")
+    for src, dest, _kind in plans:
+        print(f"  move to {holding}/: {src} -> {dest}")
+    if not apply:
+        print("\nDry-run only — nothing was moved. Re-run with --apply "
+              "to move the other file(s) to "
+              f"{holding}/ (never deleted).")
+        return 0
+    dest_dir = root / holding
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    moved, skipped, done = apply_moves(plans, root)
+    if done:
+        append_undo_log(undo_log_path(root), done)
+        update_tags_for_moves(root / DEFAULT_TAGS_FILE, done)
+    print(f"\nMoved {moved} file(s) to {dest_dir}, skipped {skipped}. "
+          f"The kept file stayed where it was. Nothing was deleted.")
+    return 0
+
+
 def cmd_compare(args) -> int:
     root = Path(args.path).resolve()
     if not root.is_dir():
@@ -2302,30 +3176,330 @@ def cmd_compare(args) -> int:
     holding = args.holding
     if holding is None:
         holding = "_duplicates" if args.source == "duplicates" else "_similar"
-    try:
-        plans = plan_compare_keep(root, keep, others, holding)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
+    return _do_compare_keep(root, keep, others, holding, args.apply)
+
+
+# ---------------------------------------------------------------------------
+# viewer — side-by-side photo viewer (GUI) + CLI list
+# ---------------------------------------------------------------------------
+# v1.7.0: the Photo viewer. A dedicated window that steps
+# through a folder's photos two at a time, side by side, with
+# large previews. Two modes: "compare" (only similar /
+# duplicate pairs, from find_compare_pairs) and "browse"
+# (every photo in the folder, two at a time, in name order).
+# Keep left / Keep right reuses the compare decision: the
+# kept file stays, the other moves to _similar/ (or
+# _duplicates/ for exact duplicates), never deleted, logged
+# for undo, tags updated. The CLI lists the pairs the viewer
+# would show (dry-run); --keep/--move/--apply makes a keep
+# decision, exactly as `compare` does.
+VIEWER_THUMB_PX = 480
+
+
+def build_viewer_pairs(root: Path, mode: str = "compare",
+                       source: str = "both", within_seconds: int = 2,
+                       include_hidden: bool = False) -> list:
+    """Pairs the Photo viewer steps through, one at a time.
+
+    Returns a list of {"kind", "reason", "left": Path,
+    "right": Path | None}. In "compare" mode each comparable
+    group of 3+ is expanded into sliding adjacent pairs
+    (a,b), (b,c), ... — the viewer skips a pair whose member
+    was already moved away by an earlier Keep, so every file
+    is still only decided once. In "browse" mode every photo
+    in the folder (top level only, name order) is paired with
+    the next one, (p0,p1), (p2,p3), ...; an odd photo at the
+    end is shown on its own (right is None, and the Keep
+    buttons are disabled for that pair). Headless-safe: no
+    display is needed.
+    """
+    if mode not in ("compare", "browse"):
+        raise ValueError("mode must be 'compare' or 'browse'")
+    pairs = []
+    if mode == "compare":
+        for g in find_compare_pairs(root, source, within_seconds,
+                                    include_hidden):
+            members = list(g["members"])
+            for i in range(len(members) - 1):
+                pairs.append({"kind": g["kind"], "reason": g["reason"],
+                              "left": members[i], "right": members[i + 1]})
+    else:
+        photos = list_gallery_photos(root, include_hidden)
+        for i in range(0, len(photos), 2):
+            pairs.append({"kind": "browse", "reason": "browse-all",
+                          "left": photos[i],
+                          "right": photos[i + 1]
+                          if i + 1 < len(photos) else None})
+    return pairs
+
+
+def cmd_viewer(args) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
         return 2
-    if not plans:
-        print("Nothing to move — the --move file(s) are the kept file.")
+    if args.keep is not None:
+        # Keep mode: the same decision as `compare`.
+        keep = Path(args.keep).resolve()
+        if not keep.is_file():
+            print(f"Error: --keep file not found: {args.keep}",
+                  file=sys.stderr)
+            return 2
+        others = [Path(o) for o in (args.move or [])]
+        if not others:
+            print("Error: --keep needs at least one --move file.",
+                  file=sys.stderr)
+            return 2
+        for o in others:
+            if not o.is_file():
+                print(f"Error: --move file not found: {o}", file=sys.stderr)
+                return 2
+        holding = args.holding
+        if holding is None:
+            holding = ("_duplicates" if args.source == "duplicates"
+                       else "_similar")
+        return _do_compare_keep(root, keep, others, holding, args.apply)
+    # List mode: show the pairs the viewer would step through.
+    # Dry-run only — nothing is moved.
+    pairs = build_viewer_pairs(root, args.mode, args.source,
+                               args.within_seconds, args.include_hidden)
+    if not pairs:
+        if args.mode == "browse":
+            print(f"No photos in {root}.")
+        else:
+            print(f"No comparable pairs found in {root} "
+                  f"(source: {args.source}).")
+            print("Tip: run `similar` / `duplicates` first to see "
+                  "what would be compared, or use "
+                  "`viewer --mode browse` to step through all "
+                  "the photos in the folder.")
         return 0
-    print(f"Keeping: {keep}")
-    for src, dest, _kind in plans:
-        print(f"  move to {holding}/: {src} -> {dest}")
-    if not args.apply:
-        print("\nDry-run only — nothing was moved. Re-run with --apply "
-              "to move the other file(s) to "
-              f"{holding}/ (never deleted).")
+    print(f"Photo viewer would show {len(pairs)} pair(s) in {root} "
+          f"(mode: {args.mode}):")
+    for i, pair in enumerate(pairs, 1):
+        left = image_details(pair["left"])
+        dims = left["dimensions"] or "dimensions unknown"
+        print(f"\nPair {i} [{pair['kind']}: {pair['reason']}]:")
+        print(f"  Left:  {left['name']} — {left['size']}, taken "
+              f"{left['date']} ({left['date_source']}), {dims}, "
+              f"modified {left['modified']}")
+        if pair["right"] is None:
+            print("  Right: (no second photo — shown on its own)")
+        else:
+            right = image_details(pair["right"])
+            dims = right["dimensions"] or "dimensions unknown"
+            print(f"  Right: {right['name']} — {right['size']}, taken "
+                  f"{right['date']} ({right['date_source']}), {dims}, "
+                  f"modified {right['modified']}")
+    print("\nOpen the Photo viewer in the GUI to step through them, "
+          "or re-run with: "
+          f"viewer {root} --keep <file-to-keep> --move <other-file> "
+          "[--apply]")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# gallery — thumbnails of all photos in a folder (GUI) + CLI list
+# ---------------------------------------------------------------------------
+# v1.7.0: the Photo gallery. Read-only — it lists photos and
+# shows thumbnails, it never moves, renames or deletes anything.
+# The GUI loads thumbnails in small batches (lazy loading) so a
+# folder with hundreds of photos does not freeze while they are
+# all decoded at once; the hover preview is a floating window,
+# not a resized grid cell, so hovering never shifts the grid.
+GALLERY_THUMB_PX = 120
+GALLERY_HOVER_PX = 400
+GALLERY_BATCH = 24
+
+
+def list_gallery_photos(root: Path, include_hidden: bool = False) -> list:
+    """All photos directly in `root`, sorted by name.
+
+    Top level only (not recursive): a gallery is one folder's
+    photos, the same folder Neil picked in the GUI. Hidden files
+    are skipped by default, symlinks are never followed, and a
+    photo that cannot be read (missing / unreadable) is still
+    listed — the GUI then shows a placeholder with its name,
+    instead of dropping it silently. Returns a list of Paths.
+    """
+    if not root.is_dir():
+        return []
+    photos = []
+    for p in sorted(root.iterdir(), key=lambda q: q.name.lower()):
+        if p.is_symlink() or not p.is_file():
+            continue
+        if not include_hidden and p.name.startswith("."):
+            continue
+        if is_photo(p):
+            photos.append(p)
+    return photos
+
+
+def gallery_items(root: Path, include_hidden: bool = False) -> list:
+    """One dict per gallery photo, with its details.
+
+    Each item is image_details() plus "readable": True when
+    dimensions could be read (Pillow, else the stdlib JPEG/PNG
+    readers), False when the file cannot be opened as an image —
+    the GUI shows a placeholder for those, with the filename.
+    Headless-safe: no display is needed.
+    """
+    items = []
+    for p in list_gallery_photos(root, include_hidden):
+        details = image_details(p)
+        details["readable"] = details["dimensions"] is not None
+        items.append(details)
+    return items
+
+
+def cmd_gallery(args) -> int:
+    """List the photos in a folder, for the gallery (read-only)."""
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"Error: {root} is not a directory.", file=sys.stderr)
+        return 2
+    items = gallery_items(root, args.include_hidden)
+    if not items:
+        print(f"No photos in {root}.")
         return 0
-    dest_dir = root / holding
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    moved, skipped, done = apply_moves(plans, root)
-    if done:
-        append_undo_log(undo_log_path(root), done)
-        update_tags_for_moves(root / DEFAULT_TAGS_FILE, done)
-    print(f"\nMoved {moved} file(s) to {dest_dir}, skipped {skipped}. "
-          f"The kept file stayed where it was. Nothing was deleted.")
+    print(f"{len(items)} photo(s) in {root}:")
+    for d in items:
+        dims = d["dimensions"] or "dimensions unknown"
+        readable = "" if d["readable"] else "  [cannot open as an image]"
+        print(f"  {d['name']} — {d['size']}, taken {d['date']} "
+              f"({d['date_source']}), {dims}, "
+              f"modified {d['modified']}{readable}")
+    print("\nRead-only — nothing was moved or deleted. In the GUI, "
+          "hover over a thumbnail to enlarge it, click one to see "
+          "its details and compare it.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Google Drive Photos (v1.7.0) — link, don't download
+# ---------------------------------------------------------------------------
+# There is no Google account, OAuth token or password stored
+# anywhere in this tool, and none is asked for. Google Photos
+# has no supported way for a small local script to just "log
+# in and list your photos" without a registered OAuth app, so
+# this feature does two honest things instead:
+#   (a) open Google Photos / Google Drive in the browser
+#       (Neil signs in there, as usual), and
+#   (b) link a *local* folder — the one Google Drive for
+#       desktop syncs his photos into on his PC — and reuse
+#       the existing Photo viewer / thumbnail gallery on it.
+# The linked path is saved in the same settings file the GUI
+# already uses (~/.file-organiser.json, alongside
+# "last_folder"), under "google_drive_photos_folder". Nothing
+# is moved, renamed, deleted or downloaded by any of this.
+GOOGLE_PHOTOS_URL = "https://photos.google.com"
+GOOGLE_DRIVE_URL = "https://drive.google.com"
+DRIVE_PHOTOS_CONFIG_KEY = "google_drive_photos_folder"
+
+
+def drive_photos_config_path(config_path=None) -> Path:
+    """Settings file holding the linked Drive photos folder."""
+    if config_path:
+        return Path(config_path)
+    return Path.home() / ".file-organiser.json"
+
+
+def _read_config(config_path: Path) -> dict:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_drive_photos_folder(config_path=None) -> str:
+    """The linked local Google Drive photos folder, or ""."""
+    folder = _read_config(drive_photos_config_path(config_path)).get(
+        DRIVE_PHOTOS_CONFIG_KEY, "")
+    return folder if isinstance(folder, str) else ""
+
+
+def save_drive_photos_folder(folder, config_path=None) -> str:
+    """Save `folder` as the linked Drive photos folder.
+
+    Other settings in the same file (e.g. "last_folder") are
+    kept. Raises ValueError if `folder` is not a directory.
+    Returns the saved path as a string.
+    """
+    path = Path(folder).expanduser()
+    if not path.is_dir():
+        raise ValueError(f"{folder} is not a folder.")
+    cfg = drive_photos_config_path(config_path)
+    data = _read_config(cfg)
+    data[DRIVE_PHOTOS_CONFIG_KEY] = str(path.resolve())
+    try:
+        cfg.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Could not save settings to {cfg}: {exc}")
+    return data[DRIVE_PHOTOS_CONFIG_KEY]
+
+
+def drive_photos_status(config_path=None) -> dict:
+    """What the Drive Photos link points at, and what is there."""
+    folder = load_drive_photos_folder(config_path)
+    exists = bool(folder) and Path(folder).is_dir()
+    return {
+        "linked_folder": folder,
+        "exists": exists,
+        "photo_count": len(list_gallery_photos(Path(folder))) if exists else 0,
+        "photos_url": GOOGLE_PHOTOS_URL,
+        "drive_url": GOOGLE_DRIVE_URL,
+    }
+
+
+def open_drive_photos_links(opener=None) -> list:
+    """Open Google Photos and Google Drive in the browser.
+
+    `opener` is webbrowser.open by default; tests pass a stub
+    so no browser is actually opened. Returns one result per
+    link. This only opens web pages — it downloads nothing.
+    """
+    open_it = opener or webbrowser.open
+    return [open_it(GOOGLE_PHOTOS_URL), open_it(GOOGLE_DRIVE_URL)]
+
+
+def cmd_drive_photos(args) -> int:
+    """Show / link / open Google Drive Photos (nothing moved)."""
+    if args.link:
+        try:
+            saved = save_drive_photos_folder(args.link, args.config)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(f"Linked Google Drive photos folder: {saved}")
+    if args.open:
+        open_drive_photos_links()
+        print("Opened in your browser:")
+        print(f"  Google Photos: {GOOGLE_PHOTOS_URL}")
+        print(f"  Google Drive:  {GOOGLE_DRIVE_URL}")
+        print("Sign in to Google in the browser if asked — "
+              "this tool never asks for your Google password.")
+    if args.show or (not args.link and not args.open):
+        status = drive_photos_status(args.config)
+        if status["linked_folder"]:
+            if status["exists"]:
+                print(f"Linked folder: {status['linked_folder']} "
+                      f"({status['photo_count']} photo(s) — "
+                      "open it with the Photo gallery / viewer).")
+            else:
+                print(f"Linked folder: {status['linked_folder']} "
+                      "(not found on this computer — link it again "
+                      "with drive-photos --link <folder>).")
+        else:
+            print("No local Google Drive photos folder linked yet.")
+            print("Link one with: drive-photos --link <folder>")
+            print("  e.g. the folder Google Drive for desktop syncs "
+                  "your photos into on your PC.")
+            print("Or open your photos in the browser with: "
+                  "drive-photos --open")
+        print(f"Google Photos: {GOOGLE_PHOTOS_URL}")
+        print(f"Google Drive:  {GOOGLE_DRIVE_URL}")
+        print("This does not download or sync from Google by itself.")
     return 0
 
 
@@ -2538,7 +3712,7 @@ def snapshot_path(root: Path) -> Path:
 
 
 def build_snapshot(root: Path, include_hidden: bool = False,
-                   hash_files: bool = True) -> dict:
+                   hash_files: bool = True, reuse: dict = None) -> dict:
     """A snapshot of a folder: every file's size, mtime and MD5.
 
     Files over SNAPSHOT_HASH_LIMIT (100 MB) are listed with
@@ -2548,6 +3722,13 @@ def build_snapshot(root: Path, include_hidden: bool = False,
     are never included. With hash_files=False no file is hashed:
     the snapshot is then only usable for a cheap new/gone/size
     comparison (used by `report`).
+
+    `reuse` is an old snapshot's {"relpath": info} dict: a file
+    whose size and mtime match the old entry keeps its old
+    MD5 instead of being re-hashed. On a second `changes`
+    run that is most of the folder, so the run is a walk +
+    stats instead of a walk + a full re-hash of everything.
+    A file whose size or mtime changed is re-hashed, as before.
     """
     files = {}
     total = 0
@@ -2560,10 +3741,19 @@ def build_snapshot(root: Path, include_hidden: bool = False,
             continue
         md5 = None
         if hash_files and st.st_size <= SNAPSHOT_HASH_LIMIT:
-            try:
-                md5 = md5_of(p)
-            except OSError:
-                md5 = None
+            rel = str(p.relative_to(root))
+            old = (reuse or {}).get(rel)
+            mtime_text = datetime.fromtimestamp(st.st_mtime).isoformat(
+                timespec="seconds")
+            if (old and old.get("size_bytes") == st.st_size
+                    and old.get("mtime") == mtime_text
+                    and old.get("md5")):
+                md5 = old["md5"]
+            else:
+                try:
+                    md5 = md5_of(p)
+                except OSError:
+                    md5 = None
         files[str(p.relative_to(root))] = {
             "size_bytes": st.st_size,
             "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(
@@ -2716,7 +3906,10 @@ def cmd_changes(args) -> int:
         print(f"Note: the snapshot was taken in {old['root']}, "
               f"not {root} — the folder has moved since. "
               f"Comparing by relative paths anyway.")
-    new = build_snapshot(root, args.include_hidden)
+    # Reuse the old snapshot's hashes for unchanged files —
+    # see build_snapshot(): a second `changes` run no longer
+    # re-hashes the whole folder.
+    new = build_snapshot(root, args.include_hidden, reuse=old["files"])
     diff = diff_snapshots(old["files"], new["files"])
 
     # --since DATE: only changes involving files modified on or
@@ -2787,17 +3980,22 @@ def cmd_changes(args) -> int:
 # ---------------------------------------------------------------------------
 
 def build_report_data(root: Path, include_hidden: bool, top: int) -> dict:
-    """Collect report data as a dict (also used for --export)."""
-    files = list(walk_files(root, include_hidden=include_hidden))
+    """Collect report data as a dict (also used for --export).
+
+    One scan for the whole report: the old code walked the
+    folder separately for the file list, the duplicates, the
+    empty folders, the large files, the old installers and
+    the similar photos — six walks, and photo_date() was
+    called again for every photo by similar. Now one scan
+    is shared, and photo dates are cached (see photo_date).
+    """
+    _scan = scan_files(root, include_hidden)
+    files = [p for p, _s, _m in _scan]
     total_size = 0
     by_ext = Counter()
     largest = []
     photos = undated = videos = 0
-    for p in files:
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
+    for p, size, _mtime in _scan:
         total_size += size
         by_ext[p.suffix.lower() or "(no extension)"] += 1
         largest.append((size, str(p.relative_to(root))))
@@ -2809,12 +4007,15 @@ def build_report_data(root: Path, include_hidden: bool, top: int) -> dict:
         if is_video(p):
             videos += 1
     largest.sort(key=lambda r: r[0], reverse=True)
-    groups = find_duplicate_groups(root, 0, include_hidden)
+    groups = find_duplicate_groups(root, 0, include_hidden, _scan=_scan)
     dup_extra = sum(g["size"] * (len(g["members"]) - 1) for g in groups)
     empties = find_empty_dirs(root, include_hidden)
-    large = find_large_files(root, 100 * 1024 * 1024, include_hidden)
-    installers = find_old_installers(root, 180, include_hidden)
-    similar = find_similar_groups(root, include_hidden=include_hidden)
+    large = find_large_files(root, 100 * 1024 * 1024, include_hidden,
+                             _scan=_scan)
+    installers = find_old_installers(root, 180, include_hidden,
+                                     _scan=_scan)
+    similar = find_similar_groups(root, include_hidden=include_hidden,
+                                  _scan=_scan)
     quarantine = quarantine_summary(root)
     purgeable = find_purge_candidates(root, 30)
     snap = load_snapshot(root)
@@ -2861,6 +4062,16 @@ def build_report_data(root: Path, include_hidden: bool, top: int) -> dict:
         "purgeable_30d_plus": len(purgeable),
         "purgeable_30d_plus_bytes": sum(c["size_bytes"] for c in purgeable),
         "changes_since_snapshot": changes_summary,
+        # Plain one-line summary, for Neil and for the GUI:
+        # the whole folder in one sentence.
+        "summary": (
+            f"{len(files)} files, {human_size(total_size)}, "
+            f"{photos} photos ({undated} undated), {videos} videos, "
+            f"{len(groups)} duplicate groups "
+            f"({human_size(dup_extra)} in extra copies), "
+            f"{len(similar)} similar-photo groups "
+            f"({sum(len(g['members']) for g in similar)} files), "
+            f"{len(empties)} empty folders"),
     }
 
 
@@ -2872,6 +4083,7 @@ def cmd_report(args) -> int:
 
     data = build_report_data(root, args.include_hidden, args.top)
     print(f"Report for {root}")
+    print(f"  Summary: {data['summary']}")
     print(f"  Total files: {data['total_files']}")
     print(f"  Total size:  {data['total_size']}")
     print(f"  Photos:      {data['photos']} ({data['undated_photos']} undated — no EXIF or "
@@ -2915,6 +4127,7 @@ def cmd_report(args) -> int:
             out.write_text(json.dumps(data, indent=2), encoding="utf-8")
         else:
             lines = [f"Report for {root}",
+                     f"Summary: {data['summary']}",
                      f"Total files: {data['total_files']}",
                      f"Total size: {data['total_size']}",
                      f"Photos: {data['photos']} "
@@ -3387,6 +4600,54 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-hidden", action="store_true")
     p.set_defaults(func=cmd_compare)
 
+    p = sub.add_parser("gallery", help="List the photos in a folder, "
+                       "for the thumbnail gallery (read-only).")
+    p.add_argument("path", help="Folder whose photos to list")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_gallery)
+
+    p = sub.add_parser("drive-photos", help="Google Drive Photos: show "
+                       "the linked local Drive photos folder, link one, "
+                       "or open Google Photos / Drive in the browser. "
+                       "No download, no sign-in inside this tool.")
+    p.add_argument("--link", metavar="PATH",
+                   help="Link a local folder (e.g. the folder Google "
+                   "Drive for desktop syncs photos into) and save it")
+    p.add_argument("--open", action="store_true",
+                   help="Open Google Photos and Google Drive in the "
+                   "browser")
+    p.add_argument("--show", action="store_true",
+                   help="Show the linked folder and the browser links "
+                   "(the default if nothing else is given)")
+    p.add_argument("--config", help="Settings file (default: "
+                   "~/.file-organiser.json)")
+    p.set_defaults(func=cmd_drive_photos)
+
+    p = sub.add_parser("viewer", help="List the pairs the Photo viewer "
+                       "would step through, or keep one and move the "
+                       "other(s) to quarantine.")
+    p.add_argument("path", help="Folder to view photos in")
+    p.add_argument("--mode", choices=["compare", "browse"],
+                   default="compare", help="compare: only similar / "
+                   "duplicate pairs (default); browse: every photo "
+                   "in the folder, two at a time")
+    p.add_argument("--source", choices=["similar", "duplicates", "both"],
+                   default="both", help="Which pairs to show in compare "
+                   "mode (default: both)")
+    p.add_argument("--within-seconds", type=int, default=2,
+                   help="Photos this close in time count as a burst "
+                   "(default: 2)")
+    p.add_argument("--keep", help="File to keep (stays where it is)")
+    p.add_argument("--move", action="append",
+                   help="File to move to quarantine (repeatable)")
+    p.add_argument("--holding", choices=["_similar", "_duplicates"],
+                   help="Holding folder (default: _duplicates for "
+                   "duplicates, _similar otherwise)")
+    p.add_argument("--apply", action="store_true",
+                   help="Actually move the file(s) (default is a dry-run)")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_viewer)
+
     p = sub.add_parser("purge", help="Permanently delete files in "
                        "_similar/ and _duplicates/ older than N days. "
                        "This is the tool's only permanent deletion.")
@@ -3508,7 +4769,65 @@ def build_parser() -> argparse.ArgumentParser:
                    "to create the schedule; do not install it")
     p.set_defaults(func=cmd_schedule)
 
+    p = sub.add_parser("repair", help="Guided repair: fix what "
+                       "`health` found — remove empty folders, move "
+                       "broken shortcuts and old installers to an "
+                       "archive folder (dry-run by default). Windows "
+                       "system repairs are listed, never run.")
+    p.add_argument("path", help="Folder to repair")
+    p.add_argument("--apply", action="store_true",
+                   help="Actually do the safe fixes (default is a "
+                   "dry-run preview)")
+    p.add_argument("--archive", help="Where old installers go "
+                   "(default: <folder>/_archive/)")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_repair)
+
+    p = sub.add_parser("zerobyte", help="Find 0-byte files (dry-run "
+                       "by default).")
+    p.add_argument("path", help="Folder to check")
+    p.add_argument("--apply", action="store_true",
+                   help="Move zero-byte files to _zero-byte/ (never "
+                   "delete; logged for undo)")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_zerobyte)
+
+    p = sub.add_parser("longpaths", help="List files whose path is "
+                       "too long for Windows or whose name has a "
+                       "character Windows forbids. Read-only.")
+    p.add_argument("path", help="Folder to check")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_longpaths)
+
+    p = sub.add_parser("dates", help="Find files with a wrong-looking "
+                       "date; --apply sets the modified date from the "
+                       "photo's own taken date (EXIF / filename).")
+    p.add_argument("path", help="Folder to check")
+    p.add_argument("--apply", action="store_true",
+                   help="Actually fix the dates (default is a dry-run "
+                   "preview)")
+    p.add_argument("--restore", action="store_true",
+                   help="Put back the old dates from the last "
+                   "--apply run, using .organiser-date-fixes.json")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_dates)
+
+    p = sub.add_parser("dupfolders", help="List folder names used in "
+                       "more than one place. Read-only.")
+    p.add_argument("path", help="Folder to check")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_dupfolders)
+
+    p = sub.add_parser("manifest", help="Write a backup manifest: "
+                       "every file with size, modified date and MD5.")
+    p.add_argument("path", help="Folder to list")
+    p.add_argument("--export", help="Where to save the manifest "
+                   "(default: <folder>/organiser-manifest.json)")
+    p.add_argument("--include-hidden", action="store_true")
+    p.set_defaults(func=cmd_manifest)
+
     return parser
+
 
 
 def main(argv=None) -> int:

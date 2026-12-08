@@ -845,6 +845,68 @@ itself was not opened here, as it needs a display.
    broken, broken-relative, junk, empty, web, bad-url).
    Not a tool bug — the expectation was corrected to 8.
 
+## 17. v1.5.0 — button descriptions + grouped GUI (tested 2026-12-08, Python 3.12.3, no Pillow needed for the checks)
+
+Test scripts: `/tmp/test_v15.py` (headless, 85 checks) and
+`/tmp/test_v15_gui.py` (opens the real window under Xvfb and
+inspects its widgets, then closes it). Neither is in the repo.
+Both test on copies under `/tmp` — `test-data/sample` is
+copied, never modified in place, and no real files are touched.
+
+### 17.1 Descriptions
+
+- `gui.BUTTON_DESCRIPTIONS` covers all 25 buttons in the
+  window, including Browse… and Browse file… — every
+  description is 5–13 words, plain English, no jargon.
+  The full list is in "New in v1.5.0" in README.md.
+- Every `_action_cell()` call in `gui.py` uses a button text
+  that is a key in that table, so no button can be added
+  without a description, and no button in the table is
+  unused — the render test asserts every description is
+  actually visible as a label in the window.
+- All 24 buttons from v1.4.0 are still present with the
+  exact same text (checked by name), and all 22 button
+  handlers from v1.4.0 are still defined. No handler was
+  changed; only the layout code in `OrganiserApp.__init__`
+  moved, plus the new `_action_cell()` / `_section()`
+  helpers.
+
+### 17.2 Grouping and layout
+
+- Sections present in the window: "Tidy up", "Photos",
+  "Find things", "Check the PC", "Finish — apply, undo or
+  clear", "Clean up safely — purge".
+- Window size is 880×800 (was 780×620) so the description
+  labels fit; the render test checks the window is that
+  size, Apply starts disabled, and the purge days box
+  still defaults to 30.
+- The render test found one real gap before it was fixed:
+  "Browse file…" had a description in the table but no
+  label showing it in the window. Fixed by adding it to
+  the tag row's description label; the render test now
+  passes with all 25 descriptions visible.
+
+### 17.3 Behaviour unchanged (headless wrappers)
+
+On a copy of `test-data/sample` under `/tmp`:
+`report_folder`, `preview_organise`, `similar_files`,
+`compare_pairs`, `preview_sort` and `preview_changes` all
+return exit code 0. The dry-run previews moved and deleted
+nothing — the only file added was `.organiser-snapshot.json`
+from the first `preview_changes` run, which is its normal
+first-run behaviour. `organiser.py --version` reports 1.5.0,
+as does `gui.__version__`.
+
+## Limitations added in v1.5.0
+
+- None in behaviour: v1.5.0 changes only the GUI layout
+  and the words under the buttons. The window has not been
+  visually checked by a person on a Windows PC with a
+  screen — it was checked under Xvfb on this Linux machine,
+  where every button and description was found in the
+  rendered window. If the 880×800 window feels too tall on
+  a small screen, it can be resized as usual.
+
 ## Limitations added in v1.4.0
 
 - `health` does not read SMART itself and never runs `sfc`,
@@ -889,3 +951,605 @@ itself was not opened here, as it needs a display.
   itself shows up once as a new file in `changes` (it is a
   real file in the folder); only the weekly report file is
   excluded from snapshots.
+
+## 18. v1.6.0 — Advanced fixer & useful tools (tested 2026-12-08, Python 3.12.3, Pillow 10.2.0)
+
+Test scripts: `/tmp/test_v16.py` (headless, 51 checks) and
+`/tmp/test_v16_gui.py` (opens the real window under Xvfb and
+inspects its widgets, 57 checks). Neither is in the repo.
+Both test on copies under `/tmp` — `test-data/sample` is
+copied, never modified in place, and no real files are touched.
+The fixture adds, on the copy only: an empty folder, a 0-byte
+file, an old installer (`SetupOld.exe`, modified 2020-01-01),
+a broken `.url` shortcut, a photo with a filename date of
+2020-12-29 but a modified date of 2025-06-01, a file dated
+1903-01-01, a file down a path over 240 characters long, and
+two folders both called "Photos".
+
+### 18.1 New commands (headless)
+
+- `repair` (dry-run): exit 0, lists the empty folder, the
+  broken shortcut and the old installer, prints `sfc /scannow`
+  and says the Windows repairs are not run — and changes
+  nothing on disk (file list identical before/after).
+- `repair --apply`: exit 0, removes the empty folder, moves
+  the broken shortcut to `_broken-shortcuts/`, moves the old
+  installer to `_archive/` (file intact, not deleted), logs
+  the moves to `.organiser-moves.json`; `undo --apply` then
+  restores both files to where they were.
+- `zerobyte`: lists the 0-byte file; `--apply` moves it to
+  `_zero-byte/` and logs the move for `undo`. Nothing deleted.
+- `longpaths`: lists the deep file (path over 240 characters).
+  Read-only — no rename, no move.
+- `dates`: lists the 2020-12-29 photo (taken date vs modified
+  date) and the 1903 file. `--apply` sets the photo's modified
+  date to 2020-12-29, leaves the 1903 file alone (no better
+  date known), writes `.organiser-date-fixes.json`; `dates
+  --restore` puts the 2025 date back.
+- `dupfolders`: lists "Photos" in 2 places, with sizes.
+  Read-only — nothing moved or merged.
+- `manifest --export manifest.json`: exit 0, lists every file
+  with size, modified date and MD5; the MD5 for `hello.txt`
+  matches a freshly computed hash.
+- `organiser.py --version` reports 1.6.0, as does
+  `gui.__version__`. The v1.5 headless suite still passes
+  except its two version assertions (now 1.6.0, as expected).
+
+### 18.2 GUI (render check under Xvfb)
+
+- All 32 buttons present (25 from v1.5.0 plus the 7 new
+  ones), all 7 new descriptions visible as labels, and the
+  new section "Advanced — fixer & useful tools" present
+  alongside the six v1.5.0 sections. Window is 880×980,
+  Apply still starts disabled, purge days still defaults
+  to 30.
+- "Windows repair commands" opens a window listing
+  `sfc /scannow`, DISM and `chkdsk`, with 6 "Copy command"
+  buttons and an Admin warning; clicking a Copy button
+  updates the status line ("Copied: ...") and does not
+  raise. Nothing is run from that window.
+
+### 18.3 Bugs found and fixed during v1.6 testing
+
+- Two failures in the first run of `/tmp/test_v16.py` were
+  test bugs, not tool bugs: `run_cli(["--version"])` returns
+  an empty string (argparse `--version` exits via
+  SystemExit, which `run_cli` catches), so the version check
+  now uses a real subprocess; and the "Admin for sfc" check
+  read the wrong field of the `REPAIR_GUIDE` tuple (the
+  "needs" text is the fourth field, not the first). Both
+  fixed in the test; the tool was not changed. Final run:
+  51/51 headless, 57/57 GUI.
+
+## Limitations added in v1.6.0
+
+- `repair` only does the safe fixes (empty folders, broken
+  shortcuts, old installers to `_archive/`). It never runs
+  `sfc`, DISM, `chkdsk` or the Memory Diagnostic, and never
+  will — those need Admin rights, can take 10-30+ minutes,
+  can ask for a reboot, and can change system files, so
+  they are shown with their exact command for Neil to run
+  himself, on purpose. `chkdsk C: /f` is shown with C: as
+  the example drive letter — use the letter of the drive
+  that has the problem.
+- `longpaths` and `dupfolders` are read-only on purpose:
+  renaming a too-long path can break a program that still
+  expects the old name, and two folders with the same name
+  can hold quite different things, so both only list what
+  they find.
+- `dates` fixes a date only when the photo's own taken date
+  is known (EXIF or filename). A file dated before 1980
+  with no EXIF or filename date is listed but left alone.
+  The fix sets the modified date to noon on the taken date
+  (the exact time of day is not stored in the taken date
+  alone). The old dates are saved so `--restore` can put
+  them back; if the log file is deleted, the old dates are
+  gone with it.
+- `manifest` lists files over 100 MB without an MD5 (same
+  limit as snapshots) — they can be checked by size, not
+  fingerprinted. The manifest itself is written after the
+  folder is walked, so it is not listed inside itself.
+- `zerobyte --apply` moves 0-byte files to `_zero-byte/`
+  rather than deleting them, because some programs use a
+  0-byte file as a placeholder — check the preview list
+  before applying.
+- As with v1.5.0, the window was checked under Xvfb on this
+  Linux machine, not visually by a person on a Windows PC
+  with a screen. The 880×980 window is taller than before;
+  it can be resized as usual.
+
+## 19. v1.7.0 — warmer, less clinical GUI (tested 2026-12-08, Python 3.12.3, Pillow 10.2.0)
+
+Test scripts: `/tmp/test_v17.py` (headless, 68 checks) and
+`/tmp/test_v17_gui.py` (opens the real window under Xvfb and
+inspects its widgets, 169 checks). Neither is in the repo.
+Both test on copies under `/tmp` — `test-data/sample` is
+copied (symlinks preserved), never modified in place, and no
+real files are touched. No organiser.py logic was changed in
+this version: only colours, fonts, spacing and the header in
+`gui.py`, plus the version bump and the docs.
+
+### 19.1 Palette and contrast (headless)
+
+- `gui.THEME` holds the whole palette in one table: warm
+  cream window background `#FBF3E4`, soft-white section
+  cards `#FFFDF7`, warm-brown header band `#8A4B1F` with
+  cream title `#FFF6E8` and pale-peach subtitle `#F5D9B8`,
+  dark warm-brown text `#3B2F2F`, muted warm-brown
+  descriptions `#6B5D4F`, warm-sand buttons `#F6EAD3`, and
+  a terracotta accent `#B4551F` with white text.
+- Every text/background pair in the palette was checked
+  against WCAG contrast and is at least 4.5:1: main text on
+  cream and on soft white, descriptions on both, headings
+  on soft white, header title and subtitle on the header
+  band, white text on terracotta, button text on sand, and
+  results/status text on their backgrounds.
+- `gui.PRIMARY_BUTTONS` is exactly `{"Organise (preview)",
+  "Apply"}` — only those two get the terracotta accent.
+- No `"grey"` colour remains anywhere in `gui.py`.
+- `organiser.py --version` and `gui.__version__` both report
+  1.7.0.
+
+### 19.2 Nothing else changed (headless)
+
+- `BUTTON_DESCRIPTIONS` holds all 33 buttons (32 from
+  v1.6.0 plus "Photo gallery") with exactly the same words
+  as before — the test compares the whole table, word for
+  word, against the v1.5.0/v1.6.0 text.
+- All 33 button handlers are still defined on
+  `OrganiserApp`, including `on_gallery`.
+- On a copy of `test-data/sample`: `report_folder` reports
+  14 files, `preview_organise` plans 14 moves and creates
+  no `Photos/` folder, `preview_duplicates` finds 2 groups,
+  `health_folder` and `preview_repair` exit 0. Nothing was
+  moved or deleted.
+
+### 19.3 Render check under Xvfb
+
+- Header present: a warm-brown band with the title
+  "File Organiser" (16pt bold, cream) and the subtitle
+  "Sort your photos and files, safely — preview first,
+  nothing moves until you say so." (10pt, pale peach).
+- Window is 880×980, resizable, minimum size 880×800;
+  root background is the warm cream.
+- All 9 sections present ("Tidy up", "Photos", "Find
+  things", "Check the PC", "Advanced — fixer & useful
+  tools", "Finish — apply, undo or clear", "Clean up
+  safely — purge", "Search", "Tag a file"), each a
+  soft-white card with a warm-brown bold heading.
+- All 33 buttons present, all 33 descriptions visible as
+  labels (the tag-row and purge descriptions share a label
+  with neighbouring text, so the test checks the words
+  appear in a label rather than matching a label exactly),
+  every description label in the muted warm brown at 9pt.
+- "Organise (preview)" and "Apply" are terracotta with
+  white text; Apply still starts disabled; purge days
+  still defaults to 30; the results area is soft white.
+- "Windows repair commands" still opens its window (warm
+  background, 6 "Copy command" buttons) and clicking Copy
+  updates the status without raising.
+
+### 19.4 Bugs found and fixed during v1.7 testing
+
+- Three failures in the first runs were test bugs, not tool
+  bugs: `shutil.copytree` without `symlinks=True` turned
+  the sample's symlink into a real copy of `notes.txt`,
+  adding a file and a third duplicate group; the
+  duplicates check looked for "2 group" where the output
+  says "2 duplicate group(s)"; and the description check
+  required a label to equal the description exactly, where
+  the tag-row and purge descriptions share a label with
+  other text. All three fixed in the tests; the tool was
+  not changed. Final runs: 68/68 headless, 169/169 GUI.
+- The older suites were re-run for regression: v1.5
+  passes 83/85 and v1.6 passes 48/51, the only failures
+  being their version assertions expecting 1.5.0 / 1.6.0
+  (now 1.7.0, as expected) — not regressions.
+
+### 19.5 Photo gallery (hover to enlarge)
+
+Test scripts: `/tmp/test_v17_gallery.py` (headless, 23 checks)
+and `/tmp/test_v17_gallery_gui.py` (opens the real window
+under Xvfb, 16 checks). Neither is in the repo. Both create
+their own sample folders under `/tmp` with real Pillow-made
+photos, never modify `test-data/sample` in place, and touch
+no real files. The gallery reuses the existing
+`make_thumbnail()` and `image_details()` helpers and the
+existing `CompareWindow` — no compare logic was duplicated.
+
+Headless (`/tmp/test_v17_gallery.py`, 23 checks, all PASS):
+
+- `list_gallery_photos()` on a folder with 3 real photos, a
+  broken `.jpg`, a `.txt`, a hidden `.jpg` and a photo in a
+  subfolder returns exactly the 4 top-level photos, sorted
+  by name — the text file, hidden file and nested photo are
+  not listed; a missing folder returns `[]`.
+- `gallery_items()` marks the real photos readable with
+  dimensions (e.g. `200x150`) and the broken `.jpg`
+  unreadable with dimensions `None`.
+- `gallery` on the command line exits 0, lists "4 photo(s)",
+  and moves/deletes nothing (file list identical before and
+  after); a missing folder exits 2.
+- `gui.gallery_photos()` / `gallery_count()` / `gallery_details()`
+  agree with the organiser functions headless, and
+  `make_thumbnail()` returns `None` headless instead of
+  crashing.
+- `GalleryWindow.show_hover_preview()` called with no Tk root
+  returns at once without raising (headless-safe), and
+  `hide_hover_preview()` is likewise safe.
+- Constants: thumbnails 120px, hover preview 400px, batch 24.
+  "Photo gallery" is in `BUTTON_DESCRIPTIONS` with its plain
+  description, and both versions still report 1.7.0.
+
+Render check under Xvfb (`/tmp/test_v17_gallery_gui.py`,
+16 checks, all PASS):
+
+- "Photo gallery" button is in the main window (33 buttons
+  total, 32 from v1.6.0 plus the gallery); Apply still
+  starts disabled.
+- Opening the gallery on a folder with 30 real photos plus
+  a broken one reports "31 photo(s)", opens one gallery
+  window, and the first batch of thumbnails is visible at
+  once; after the `after()` batches run, all 31 filenames
+  are in the grid (lazy loading works, no freeze).
+- Simulating `<Enter>` on a thumbnail opens exactly one
+  floating preview window with an enlarged image and a
+  "Size:" details line; `<Leave>` closes it, and the grid
+  does not reflow (the preview is a separate floating
+  window, not a resized cell).
+- Clicking a thumbnail opens one details window showing
+  name/size/dimensions and a "Compare this photo" button.
+
+Regression: the v1.6 GUI suite now reports 56/57 — its one
+failure is only its count expecting 32 buttons, now 33 with
+the gallery (expected, not a regression). The v1.5 headless
+suite passes 83/85 and v1.6 headless 48/51, the only
+failures being their version assertions expecting 1.5.0 /
+1.6.0 (now 1.7.0). The v1.7 restyle suite still passes
+68/68 headless.
+
+## 20. v1.7.0 — Google Drive Photos link (tested 2026-12-08, Python 3.12.3, Pillow 10.2.0)
+
+Test scripts: `/tmp/test_v17_drive_photos.py` (headless, 26
+checks) and `/tmp/test_v17_drive_photos_gui.py` (opens the
+real window under Xvfb, 12 checks). Neither is in the repo.
+Both use their own settings file under `/tmp` (via
+`--config` / the organiser helpers) and their own sample
+folders with Pillow-made photos — no real files touched,
+no browser actually opened (the open call is stubbed in
+the headless tests), and no Google account, token or
+password is involved anywhere.
+
+### 20.1 CLI + link storage (headless)
+
+- `drive-photos --show` with no link: exit 0, prints "No
+  local Google Drive photos folder linked yet", the
+  `--link` and `--open` hints, and both URLs
+  (https://photos.google.com, https://drive.google.com).
+- `drive-photos --link <folder>` on a folder with 3 photos:
+  exit 0, prints "Linked Google Drive photos folder: ...",
+  and `--show` afterwards reports the folder with
+  "3 photo(s)".
+- `drive-photos --link <not-a-folder>`: exit 2, prints an
+  error, and writes nothing to the settings file.
+- `drive-photos --link <folder>` on a folder that was
+  deleted afterwards: `--show` reports it as "not found on
+  this computer" and asks to link it again.
+- Saving the link keeps the other keys in the settings
+  file: a file with `{"last_folder": "/tmp/x"}` still has
+  `last_folder` after the link is saved, and vice versa —
+  `gui.save_last_folder()` now preserves the Drive link
+  instead of overwriting the file (bug found by this
+  feature's tests; fixed in `gui.py`).
+- `open_drive_photos_links()` with a stub opener is called
+  with exactly the two URLs, in order, and returns the
+  stub's results; the real `webbrowser.open` is never
+  called by the tests.
+- `drive_photos_status()` on the linked folder agrees with
+  `gallery_items()` on the same folder (same photo count),
+  so the gallery/viewer reuse is real, not just claimed.
+- `drive-photos` moves/deletes nothing: file list identical
+  before and after every command above; `organiser.py
+  --version` still reports 1.7.0.
+
+### 20.2 GUI (render check under Xvfb)
+
+- "Google Drive Photos" button is in the Photos section
+  of the main window, with its plain description
+  ("Open your Google Photos online, or link a local Drive
+  folder.") visible as a label; total button count is now
+  35 (32 from v1.6.0 plus Photo gallery, Photo viewer and
+  Google Drive Photos). Apply still starts disabled.
+- `open_drive_photos_window()` opens a window titled
+  "Google Drive Photos" with the plain-English note that
+  it does not download or sync from Google by itself, and
+  four buttons: "Open Google Photos in browser",
+  "Open Google Drive in browser", "Link a local Drive
+  folder…" and "View linked photos", plus both URLs shown.
+- With a folder linked, `on_drive_photos` opens the Photo
+  gallery on that folder (gallery window title names the
+  folder) instead of the dialog window.
+- Clicking "Link a local Drive folder…" is covered
+  headless by the save/load helpers (the filedialog itself
+  needs a person to pick a folder, so it was not clicked
+  in the automated test).
+
+### 20.3 Merge note — counts in the older v1.7 suites
+
+v1.7.0 was built by several agents at once (restyle,
+Photo viewer, thumbnail gallery, this feature), all
+editing the same files. The restyle suite
+(`/tmp/test_v17.py`, `/tmp/test_v17_gui.py`) and the
+gallery suite hard-code 33 buttons / 33 descriptions
+(32 + Photo gallery). With "Photo viewer" and
+"Google Drive Photos" added, those suites now fail only
+on their count assertions (34/35 instead of 33) — the
+words, handlers and colours they check still pass. Their
+expected counts need updating to 35 at merge time; that
+is a test-count update, not a tool regression. The same
+applies to the README/TESTS counts quoted in §19
+("33 buttons") — superseded by the 35 above.
+
+## Limitations added in v1.7.0
+
+- v1.7.0 changes only the GUI's look (colours, fonts,
+  spacing, header). Tkinter cannot draw truly rounded
+  buttons, so the softer feel comes from flat buttons with
+  generous padding rather than rounded corners. The exact
+  shades may render slightly differently on Windows
+  (system font, display scaling) than under Xvfb here.
+- As with v1.5.0/v1.6.0, the window was checked under Xvfb
+  on this Linux machine, not visually by a person on a
+  Windows PC with a screen.
+- Photo gallery: thumbnails need Pillow — without it the
+  grid shows "(no preview)" placeholders. HEIC photos need
+  Pillow (or a system HEIC codec) for a thumbnail. The
+  gallery is top level only, not recursive, and shows one
+  folder at a time. Hover preview position is clamped to
+  the screen, but on a multi-monitor Windows setup the
+  preview may appear on the primary monitor's edge rather
+  than beside the cursor — it still closes on Leave.
+
+## 21. v1.7.0 — Photo viewer (tested 2026-12-08, Python 3.12.3, Pillow 10.2.0)
+
+Test scripts: `/tmp/test_v17_viewer.py` (headless, 40 checks) and
+`/tmp/test_v17_viewer_gui.py` (opens the real window under Xvfb
+and inspects its widgets, 26 checks). Neither is in the repo.
+Both test on copies under `/tmp` — `test-data/sample` is
+copied (symlinks preserved), never modified in place, and no
+real files are touched. The headless fixture also builds three
+synthetic JPEGs (via Pillow, different colours) with the same
+modified time, to make a 3-photo same-time burst group.
+
+### 21.1 New command + viewer pairs (headless)
+
+- `organiser.py --version` and `gui.__version__` both report
+  1.7.0.
+- `build_viewer_pairs(folder, "compare")` on a copy of
+  `test-data/sample` returns 3 pairs, in order: 1 similar
+  (swan + swan-copy, both dating to 2020-12-29) and 2 exact
+  duplicates (hello.txt / hello-copy.txt, swan /
+  swan-copy.jpg) — the same pairs `compare` shows, in the
+  same order. A 3-photo burst group expands into 2 sliding
+  pairs (a,b), (b,c) sharing the middle photo.
+- `build_viewer_pairs(folder, "browse")` on the same copy
+  returns 3 pairs covering all 5 photos once, in name order;
+  the odd last photo (undated.jpg) is a pair with
+  `right=None`. A bad mode raises `ValueError`.
+- `viewer <folder>` (list mode) exits 0, lists every pair
+  with name, size, taken date, dimensions and modified date,
+  and moves nothing (file list identical before/after).
+  `viewer --mode browse` lists 3 pairs. `viewer --keep X
+  --move Y` without `--apply` prints "Dry-run only" and
+  moves nothing.
+- `viewer --keep swan-copy.jpg --move 2020-12-29-swan.jpg
+  --holding _duplicates --apply` exits 0: the kept file
+  stays, the other moves to `_duplicates/` byte-identical
+  (MD5 checked), the undo log is written, and `undo --apply`
+  puts it back. Nothing was deleted.
+- `viewer --mode browse --keep exif-photo.jpg --move
+  IMG_20201227_grogu.jpg --apply` moves the loser to
+  `_similar/`; a tag put on the loser beforehand is found
+  by `tag find` at its new `_similar/` path (tags follow the
+  move), and `undo --apply` restores it.
+- `gui.viewer_pairs()` / `gui.viewer_keep()` wrappers do the
+  same through `run_cli`.
+- Regression: `compare` still lists 3 groups, `gallery`
+  still exits 0, and the older suites re-run as before —
+  v1.5 passes 83/85 and v1.6 passes 48/51, the only failures
+  being their version assertions expecting 1.5.0 / 1.6.0
+  (now 1.7.0, as expected). The v1.7 restyle suites now
+  report 67/68 headless and 176/177 GUI: the single failure
+  in each is the "33 buttons" count — the window now has 35
+  buttons (Photo viewer and Google Drive Photos were added
+  after those tests were written), and all 33 original
+  buttons and descriptions are still present and unchanged.
+  That is a test-count lag from parallel v1.7.0 work, not a
+  regression.
+
+### 21.2 GUI (render check under Xvfb)
+
+- Exactly one "Photo viewer" button in the main window, with
+  its description ("Step through photos two at a time, keep
+  the better one.") visible as a label. It sits in the Photos
+  section at row 1, column 1, in a different cell from
+  "Google Drive Photos" (row 1, column 0). Apply still starts
+  disabled.
+- Pressing it on a 3-photo burst folder opens a
+  "Photo viewer — step through two at a time" window,
+  900×680, titled "Pair 1 of 2", with two mode radio buttons
+  ("Similar & duplicate pairs", "Browse all photos in
+  folder") and all six buttons: "← Previous pair",
+  "Next pair →", "Keep left", "Keep right", "Skip pair",
+  "Close". Both sides show a real thumbnail (Pillow present),
+  not a placeholder.
+- "Next pair →" moves to "Pair 2 of 2"; "← Previous pair"
+  goes back to "Pair 1 of 2".
+- "Keep left" on pair 1 keeps a.jpg where it is and moves
+  b.jpg to `_similar/`, intact (size > 0), with the move in
+  `.organiser-moves.json`.
+- Switching the mode radio to "Browse all photos in folder"
+  rebuilds the pair list without closing the window (title
+  then shows browse mode; with one photo already moved away,
+  2 photos remain as "Pair 1 of 1").
+- Opening the viewer on an empty folder opens no window and
+  reports no pairs.
+
+### 21.3 Bugs found and fixed during v1.7 viewer testing
+
+- Three failures in the first headless run were test bugs,
+  not tool bugs: the sample copy has 3 compare pairs, not 2
+  (swan + swan-copy are both a similar pair and a duplicate
+  pair, as `compare` also shows); the keep test expected the
+  loser in `_duplicates/` without passing `--holding`
+  (default holding is `_similar/` unless `--source
+  duplicates`); and the tag check used the default tags
+  file in the working directory instead of the folder's
+  `.organiser-tags.json`, while the browse-pair count check
+  re-used a folder already changed by an earlier keep. All
+  four fixed in the test; the tool was not changed. Final
+  runs: 40/40 headless, 26/26 GUI.
+- One failure in the first GUI run was also a test bug:
+  `grid_info()` on the button itself is empty because
+  `_action_cell` grids a cell Frame and packs the button
+  inside it — the cell check now reads the parent frame.
+  Final run: 26/26.
+
+### 21.4 Limitations (Photo viewer)
+
+- Compare mode follows `compare` exactly: a pair can be any
+  exact-duplicate file type, not only photos, and the same
+  two photos can appear once as a similar pair and again as
+  a duplicate pair. The viewer never hides that — it shows
+  both, with the kind in the title.
+- HEIC photos need Pillow (or a system HEIC codec) to show
+  a thumbnail; without one the side shows "(preview
+  unavailable — no Pillow / display)" and the photo can
+  still be compared by its details.
+- Browse mode is top level only, not recursive, and shows
+  one folder at a time; use `organise` first if the photos
+  are scattered across subfolders.
+- After a Keep, "← Previous pair" cannot go back to a pair
+  whose file was moved away — it skips forward again to the
+  next pair still in place, which may be "No more pairs to
+  view." if that was the last one.
+- As with v1.5.0/v1.6.0, the window was checked under Xvfb
+  on this Linux machine, not visually by a person on a
+  Windows PC with a screen.
+
+## 21. v1.7.0 — optimisation / development pass (tested 2026-12-08, Python 3.12.3, Pillow 10.2.0)
+
+Test script: `/tmp/test_v17_opt.py` (not in the repo — it
+creates its own folders under `/tmp/opt-test`, which are
+removed at the start of each run). **50 checks, all PASS.**
+It also re-checks the sample folder (`test-data/sample`,
+never modified): report still 14 files / 2 duplicate
+groups / 3 similar groups, duplicates still 2 groups,
+organise still plans 14 moves. No organiser.py logic
+outside this section was changed except the version
+(which stays 1.7.0) — gui.py was not touched at all.
+
+### 21.1 One scan, partial hashing, cached photo data
+
+- `scan_files()` returns the same file set, sizes and
+  mtimes as `walk_files()` + `stat()` on the sample.
+- Duplicates on a folder with eight 5 MB same-size files
+  that differ after 64 KB plus one identical 5 MB pair:
+  exactly 1 group (the identical pair), matching a
+  full-MD5 reference grouping, in under 2 s.
+- `report` / `health` / `duplicates` / `empty` /
+  `similar` / `longpaths` / `dupfolders` / `zerobyte` /
+  `changes` all still exit 0 on the sample and on a
+  1,982-file bench folder, with the same counts as
+  before the pass (report: 14 files on the sample,
+  1,982 on the bench; duplicates: 2 groups / 13 groups).
+  Bench timings (min of 3 subprocess runs, after):
+  report 0.69s (was 0.76s), health 0.43s (was 0.52s),
+  duplicates 0.30s, empty 0.23s, similar 0.27s,
+  longpaths 0.17s, dupfolders 0.27s, zerobyte 0.17s,
+  changes 0.33s. The remaining time is mostly Python
+  starting up; the algorithmic wins below are bigger
+  than the wall-clock change on tiny files.
+- `photo_date()` is cached: the cache reports hits on a
+  second call for the same file, and a missing file
+  still raises OSError (image_details relies on it).
+
+### 21.2 Empty folders, snapshot reuse, apply_moves fix
+
+- `find_empty_dirs()` on a tree with 121 outermost empty
+  folders (60 chains, 60 single folders, one empty
+  subfolder under a folder with a file) returns exactly
+  the brute-force reference list, in about 0.11s warm.
+- Snapshot reuse: a snapshot built with
+  `reuse=<old snapshot>` is identical to a fresh one;
+  changing one file re-hashes only that file; on the
+  50 MB duplicate folder above, the reuse run is faster
+  than a full re-hash and returns identical hashes.
+- `apply_moves()`: moving a file onto an identical copy
+  is now skipped (1 skipped, 0 moved, source still
+  there) — before this fix the check was dead code and
+  a `(1)` copy was created instead. Moving onto a
+  different file still creates the `(1)` suffix and
+  leaves the old destination untouched.
+
+### 21.3 Developed functions
+
+- Report: `build_report_data()` includes a `summary`
+  string ("14 files, 972 B, 5 photos (2 undated), 1
+  videos, 2 duplicate groups (45 B in extra copies), 3
+  similar-photo groups (4 files), 0 empty folders" on
+  the sample), printed as the `Summary:` line.
+- Similar: a burst of three photos 1 s apart with sizes
+  100 KB / 105 KB / 500 KB now yields one same-time
+  group (the 100 KB + 105 KB pair); the old code dropped
+  the whole burst because the sizes spanned over 20%.
+- Long paths: a file down a 12-folder deep path is
+  found, with a suggested name keeping its `.txt`
+  extension and a suggested path of 240 characters or
+  fewer (the folders are trimmed too — shortening the
+  filename alone left it at 358 characters, which is
+  what the first version of the suggestion did; fixed
+  in the test run). A banned `<` in a name is suggested
+  as `_`.
+- Duplicate folders: two "Photos" folders sharing only
+  `a.txt` report `shared_filenames: ["a.txt"]`,
+  `shared_filename_count: 1`, and
+  `same_size_and_count: False` (their totals differ).
+- Wrong dates: a photo whose Takeout sidecar says
+  2019-01-01 is reported with source `takeout-json`
+  and taken `2019-01-01`; a file with a modified date
+  3 days in the future is flagged; a filename-dated
+  photo is still flagged as before.
+- Health: `build_health_data()` biggest folders carry
+  `share_percent`, summing to ~100% on the sample, and
+  totals are unchanged (14 files).
+- Content search: `content --text hello` on the sample
+  still finds 4 matches; `large --min-size 10` prints
+  the new "By file type" breakdown.
+- Version: `organiser.py --version` still reports
+  1.7.0; `gui.py` imports cleanly and reports 1.7.0.
+
+## Limitations added in v1.7.0 (optimisation pass)
+
+- The speed gains are algorithmic (one walk, partial
+  hashing, cached EXIF, snapshot hash reuse) rather
+  than a rewrite: on a folder of a few hundred small
+  files the wall-clock change is small (about 10% on
+  report/health), because Python startup dominates.
+  The gains grow with folder size and file size — most
+  of all on large same-size files (duplicates), deep
+  empty trees (empty/dupfolders) and second `changes`
+  runs (snapshot reuse).
+- `scan_files()` keeps the whole file list in memory
+  (path + size + mtime per file). On a folder with
+  hundreds of thousands of files that is a few tens of
+  MB; the old per-command walks used less memory at any
+  one moment but did the work several times over.
+- The photo-date / brightness / dimensions caches live
+  for the life of one process only (one CLI run) and are
+  keyed by (path, size, mtime), so a file changed
+  between runs is never served a stale date.
+- `longpaths` suggestions are only suggestions: trimming
+  folder names to fit 240 characters can break a program
+  that expects the old folder name, so nothing is ever
+  renamed by the tool.

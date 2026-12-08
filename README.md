@@ -82,6 +82,106 @@ only the standard library, that can:
     `undo`). Shortcuts whose target cannot be read are listed
     as "unknown target", not moved; web `.url` links are
     listed, not moved.
+19. **Guided repair** (`repair`) — the "next step up" from
+    the health check. It re-runs the health check and lists
+    the safe fixes: verified-empty folders to remove, broken
+    shortcuts to move to `_broken-shortcuts/`, and old
+    installers (180 days or older) to move to an archive
+    folder (`_archive/` by default, never deleted). Preview
+    first; `--apply` does only those safe fixes, and every
+    move is logged for `undo`. It also lists the Windows
+    system repairs (sfc, DISM, chkdsk, Memory Diagnostic,
+    CrystalDiskInfo) with the exact command and what it
+    needs — and never runs them.
+20. **Zero-byte files** (`zerobyte`) — finds files of exactly
+    0 bytes. Preview first; `--apply` moves them to a
+    `_zero-byte/` folder (never deleted, logged for `undo`).
+    Check the list first: some programs use a 0-byte file as
+    a placeholder.
+21. **Long paths** (`longpaths`) — lists files whose full path
+    is over 240 characters, or whose name has a character
+    Windows forbids, or ends in a space or full stop.
+    Read-only: it never renames anything.
+22. **Wrong dates** (`dates`) — finds photos and videos whose
+    taken date (EXIF, else the date in the filename) is more
+    than a day away from their modified date, and any file
+    dated before 1980 (the 1903 and 1970 dates that turn up
+    in old photo libraries) or over a year in the future.
+    Preview first; `--apply` sets the modified date to the
+    taken date (noon that day) for the files where a better
+    date is known, and saves the old dates to
+    `.organiser-date-fixes.json` — `dates --restore` puts
+    them back. File contents are never touched.
+23. **Duplicate folder names** (`dupfolders`) — lists folder
+    names used in more than one place, with each folder's
+    size and file count. Read-only: a shared name does not
+    mean the contents match, so nothing is moved or merged.
+24. **Backup manifest** (`manifest`) — writes a list of every
+    file in a folder with its size, modified date and MD5
+    fingerprint (files over 100 MB are listed without a
+    hash), saved as JSON (default
+    `organiser-manifest.json`). Keep it with a backup: if
+    files go missing later, compare against it to see
+    exactly what changed.
+25. **Photo gallery** (`gallery`) — shows every photo in a
+    folder as a grid of thumbnails. Hovering over a
+    thumbnail enlarges it in a floating preview next to the
+    cursor; clicking one shows its full details (name, size,
+    date taken/modified, dimensions) and offers to compare
+    it side by side. Read-only — the gallery never moves,
+    renames or deletes anything.
+26. **Google Drive Photos** (`drive-photos`) — links to your
+    Google photos two ways: open Google Photos
+    (https://photos.google.com) and Google Drive
+    (https://drive.google.com) in your browser, and/or link
+    a local folder — the one Google Drive for desktop syncs
+    your photos into on your PC — saved in
+    `~/.file-organiser.json`, so the Photo gallery and Photo
+    viewer show those photos just like local ones. It does
+    not download or sync from Google by itself, and it never
+    asks for your Google password. See "New in v1.7.0" below.
+27. **Photo viewer** (`viewer`) — step through a folder's
+    photos two at a time, side by side, with a large preview
+    and name, size, date taken/modified and dimensions under
+    each photo. Two modes: compare (only similar/duplicate
+    pairs) and browse (every photo in the folder, two at a
+    time). "Keep left" / "Keep right" keeps one and moves
+    the other to `_similar/` (or `_duplicates/` for exact
+    duplicates) — never deleted, logged for `undo`. Preview
+    the pairs with `viewer <folder>` (dry-run); `viewer
+    <folder> --keep <file> --move <other> --apply` makes a
+    keep decision from the command line.
+
+## What's new in v1.7.0
+
+The GUI has a warmer, less clinical look, and the Photos
+section has three new buttons: **Photo gallery** (item 25
+above), **Google Drive Photos** (item 26 above) and **Photo
+viewer** (item 27 above). Nothing about what any older
+button does has changed. See "New in v1.7.0" near the end
+of this file for the details and the limits.
+
+## What's new in v1.6.0
+
+Items 19 to 24 above are new in v1.6.0. The GUI has a new
+"Advanced — fixer & useful tools" section: Repair guide,
+Zero-byte files, Long paths, Wrong dates, Duplicate folders,
+Backup manifest, and a "Windows repair commands" window that
+shows the exact sfc / DISM / chkdsk / Memory Diagnostic /
+CrystalDiskInfo commands with a Copy button for each — the
+tool never runs those repairs itself. See "New in v1.6.0"
+near the end of this file for the details and the limits.
+
+## What's new in v1.5.0
+
+Nothing new under the hood — the GUI is easier to use. Every
+button now has a short plain-English description underneath
+it, and the buttons are grouped into labelled sections
+("Tidy up", "Photos", "Find things", "Check the PC",
+"Finish — apply, undo or clear", "Clean up safely — purge").
+See "New in v1.5.0" near the end of this file for the full
+list of descriptions. No button was removed and no button
+does anything different.
 
 ## What's new in v1.4.0
 
@@ -118,8 +218,9 @@ a heuristic, not an exact test).
 ## Safety first
 
 - **Dry-run is the default.** `organise`, `duplicates`, `similar`,
-  `sort`, `rename`, `compare`, `takeout` and `purge` only show what they
-  *would* do. Nothing is moved or deleted unless you add `--apply`.
+  `sort`, `rename`, `compare`, `takeout`, `purge`, `repair`,
+  `zerobyte` and `dates` only show what they *would* do. Nothing
+  is moved or deleted unless you add `--apply`.
   `changes` never moves or deletes anything at all — its first run
   only writes the snapshot file. `schedule` never moves or deletes
   anything either: the scheduled job only runs `report` and saves
@@ -127,7 +228,8 @@ a heuristic, not an exact test).
   (`--script-only` only writes the script and prints the command).
 - **Files are never deleted — except by `purge`.** Duplicate extras
   are moved to `_duplicates/`, similar-photo extras to `_similar/`,
-  broken shortcuts to `_broken-shortcuts/`,
+  broken shortcuts to `_broken-shortcuts/`, zero-byte files to
+  `_zero-byte/`, old installers to `_archive/`,
   where you can check them and restore them with `undo`. Only
   `purge` permanently deletes anything, and only files inside
   those two holding folders that are older than the days you set
@@ -138,10 +240,14 @@ a heuristic, not an exact test).
   touches anything outside `_similar/` and `_duplicates/`.
   Purged files are recorded in `.organiser-purged.json`, and
   their undo-log entries are removed so `undo` cannot try to
-  restore a deleted file. The only other removal is
-  `empty --apply --remove-empty`, which removes only folders
-  verified to contain 0 files, and only when you ask for it
-  explicitly.
+  restore a deleted file. The only other removals are
+  `empty --apply --remove-empty` and the empty-folder step of
+  `repair --apply`, which remove only folders verified to
+  contain 0 files, and only when you ask for it explicitly.
+  Windows system repairs (sfc, DISM, chkdsk, Memory
+  Diagnostic) are never run by this tool at all — they are
+  listed with their exact command for Neil to run himself,
+  as Admin, on purpose.
 - **Every applied move is logged** to `.organiser-moves.json`
   in the folder, so `undo` can move files back.
 - **Hidden files are skipped by default** (use `--include-hidden`
@@ -218,6 +324,29 @@ The window is titled "File Organiser" and has:
   deleted. Needs a display; without one, use `compare` on the
   command line. Thumbnails need Pillow — without it, the window
   still shows the filenames and details.
+- **Photo gallery** — opens a scrollable grid of thumbnails of
+  all the photos in the chosen folder, with the filename under
+  each. Hover over a thumbnail to enlarge it in a floating
+  preview next to the cursor (about 400px, with name, size,
+  date and dimensions); click a thumbnail for its full details
+  and a "Compare this photo" button, which opens the
+  side-by-side window if that photo has a similar/duplicate
+  pair. Read-only — the gallery never moves or deletes
+  anything. Needs a display; without one, use `gallery` on the
+  command line. Thumbnails need Pillow — without it, the grid
+  shows "(no preview)" placeholders with filenames.
+- **Photo viewer** — opens a window that steps through the
+  chosen folder's photos two at a time, side by side, with
+  a large preview and name, size, date and dimensions under
+  each. "← Previous pair" / "Next pair →" step through;
+  "Keep left" / "Keep right" keeps one and moves the other
+  to `_similar/` or `_duplicates/`; "Skip pair" leaves both
+  alone. Two modes at the top of the window: "Similar &
+  duplicate pairs" or "Browse all photos in folder", which
+  can be switched without closing the window. Needs a
+  display; without one, use `viewer` on the command line.
+  Thumbnails need Pillow — without it, the window still
+  shows the filenames and details.
 - **Purge (preview)** — type the number of days (default 30) and
   preview the files in `_similar/` and `_duplicates/` older than
   that. Press Apply and confirm to permanently delete them.
@@ -990,6 +1119,380 @@ before applying. On Linux, a shortcut pointing at a Windows
 path (e.g. `C:\Users\...`) is reported "broken" because that
 path does not exist here; that is correct on the PC, where
 the same path would be checked against the real drive.
+
+## New in v1.5.0
+
+The GUI (`gui.py`) is tidier and explains itself. Buttons
+are grouped into labelled sections, and every button has a
+short description underneath it — about 5–13 words, in plain
+English, no jargon. The descriptions live in one table in
+`gui.py` (`BUTTON_DESCRIPTIONS`), so the window, this file
+and the tests all use the same words.
+
+| Button | What it says underneath |
+|---|---|
+| Organise (preview) | Show how files would be sorted into folders. Nothing moves yet. |
+| Duplicates | Find exact copies of the same file, so you can keep one. |
+| Sort Downloads | Sort a messy Downloads folder into Music, Games, Films and more. |
+| Rename (preview) | Show tidy new names, removing ' (1)' and ' - Copy'. |
+| Takeout (preview) | Sort a Google Photos Takeout download into date folders. |
+| Similar | Find photos taken together, and dark or blank ones. |
+| Compare side-by-side | View two similar photos next to each other and pick which to keep. |
+| Report | A simple summary: how many files, how big, what types. |
+| Content search | Find files that contain a word or phrase inside them. |
+| Export report | Save the folder summary as a file to keep or share. |
+| What's changed | See what is new, moved or gone since the last check. |
+| Schedule | Set up a weekly preview report that runs by itself. |
+| Health check | Check disk space and PC health. Read-only, changes nothing. |
+| Broken shortcuts | Find shortcuts that point to files that are gone. |
+| Large files | List the biggest files and old installers taking up space. |
+| Empty folders | List folders with nothing in them, so you can remove them. |
+| Apply | Carry out the preview you just saw, after you confirm. |
+| Undo (preview) | Go back to an earlier state, move files back where they were. |
+| Clear | Empty the results box below. Your files are not touched. |
+| Purge (preview) | Delete old files in `_similar/` and `_duplicates/` for good. |
+| Search | Find files by name or file type. Nothing is moved. |
+| Add tag | Stick a word label on a file, like 'holiday' or 'work'. |
+| Find tag | Show every file with the tag word you typed. |
+| Browse… | Pick a folder on your computer to work on. |
+| Browse file… | Pick the file you want to tag. |
+
+The sections are: **Tidy up** (Organise, Duplicates, Sort
+Downloads, Rename, Takeout), **Photos** (Similar, Compare
+side-by-side), **Find things** (Report, Content search,
+Export report, What's changed, Schedule), **Check the PC**
+(Health check, Broken shortcuts, Large files, Empty
+folders), **Finish — apply, undo or clear** (Apply, Undo,
+Clear) and **Clean up safely — purge** (Purge, with its
+"days" box). The window is a little bigger (880×800, was
+780×620) so the descriptions fit.
+
+Nothing else changed: every button calls the same handler
+as before, preview-then-Apply still applies, Apply is still
+disabled until a preview is shown, and Purge is still the
+only thing that ever deletes a file.
+
+## New in v1.7.0
+
+The GUI (`gui.py`) has a warmer, less clinical look. Nothing
+about what any button does has changed — only colours, fonts
+and spacing, all in one `THEME` table at the top of `gui.py`,
+so the look stays consistent across the main window, the
+side-by-side compare window, the photo gallery and the
+Windows repair commands window.
+
+| Where | What it looks like now |
+|---|---|
+| Header | A warm brown band across the top with "File Organiser" in large cream type, and underneath, in pale peach: "Sort your photos and files, safely — preview first, nothing moves until you say so." |
+| Background | Warm cream (`#FBF3E4`) instead of stark white/grey. |
+| Sections | Soft-white cards (`#FFFDF7`) with warm-brown bold headings, and more padding between sections (8px) and inside each card, so they breathe instead of crowding together. |
+| Buttons | Flat, with generous padding. Ordinary buttons are warm sand (`#F6EAD3`) with dark warm-brown text. The two main actions — **Organise (preview)** and **Apply** — are terracotta (`#B4551F`) with white text, so the eye lands on them first. |
+| Descriptions | 9pt warm brown (`#6B5D4F`) on the soft-white cards, instead of small grey text. Every description still says exactly what it said in v1.5.0/v1.6.0. |
+| Results / status | The preview/results area is soft white with dark warm-brown text; the status bar at the bottom is pale sand. |
+
+Readability was checked, not just eyeballed: every text /
+background pair in the palette (main text, descriptions,
+headings, header title and subtitle, white text on the
+terracotta buttons, button text on sand, results and status
+text) has a contrast ratio of at least 4.5:1, and no text in
+the window is smaller than 9pt. There is no grey-on-grey
+text left anywhere in the window.
+
+The window is still 880×980, still resizable, with a minimum
+size of 880×800, and it still opens and runs headless exactly
+as before (importing `gui` creates no window; the tests open
+the real window under Xvfb). Apply still starts disabled
+until a preview is shown, purge days still defaults to 30,
+and all 35 buttons (32 from v1.6.0 plus "Photo gallery",
+"Photo viewer" and "Google Drive Photos") are
+still there with the same text, descriptions and handlers.
+
+**Photo gallery** (item 25 above) is also new in v1.7.0. The
+GUI has a **"Photo gallery"** button in the Photos section,
+next to Similar and Compare side-by-side.
+
+```bash
+python3 organiser.py gallery ~/Pictures
+```
+
+`gallery` lists the photos directly in a folder (top level
+only, not subfolders), with name, size, taken date,
+dimensions and whether the file opens as an image. In the
+GUI, the gallery opens a scrollable grid of 120px
+thumbnails with the filename under each one. Thumbnails
+are loaded in batches of 24, so a folder with hundreds of
+photos opens at once and fills in instead of freezing.
+
+Hovering the mouse over a thumbnail opens a floating
+preview next to the cursor — a ~400px version of that
+photo, with its name, size, date and dimensions underneath
+— and moving the mouse away closes it. The preview is a
+separate floating window, not a resized grid cell, so
+hovering never shifts or reflows the grid. Clicking a
+thumbnail opens a details window for that photo (large
+preview plus full details) with a "Compare this photo"
+button: if the photo belongs to a similar or duplicate
+pair it opens the existing side-by-side Compare window
+on that pair; if not, it says so and nothing happens.
+
+The gallery never moves, renames or deletes anything. The
+only move that can follow from it is the Compare window's
+Keep left / Keep right, which moves the other file to
+`_similar/` or `_duplicates/` as before, logged for `undo`.
+
+Limitations: thumbnails need Pillow — without it, the grid
+shows "(no preview)" placeholders with filenames, and the
+hover/details windows show the details text only. HEIC
+photos likewise need Pillow (or a system HEIC codec) to
+show a thumbnail; without one they are listed with
+"(no preview)" and can still be compared by their details.
+A photo that cannot be opened as an image is still listed
+in the gallery and in `gallery` on the command line, marked
+"[cannot open as an image]". Very large folders are handled
+by the batch loading, but the first batch still has to
+decode 24 images — on a slow PC the grid fills in over a
+few seconds. The gallery shows one folder at a time; use
+`organise` first if the photos are scattered across
+subfolders.
+
+**Google Drive Photos** (item 26 above) is also new in
+v1.7.0. The GUI has a **"Google Drive Photos"** button in
+the Photos section, next to Similar, Compare side-by-side
+and Photo gallery. It says underneath: "Open your Google
+Photos online, or link a local Drive folder."
+
+```bash
+python3 organiser.py drive-photos --show
+python3 organiser.py drive-photos --link ~/GoogleDrive/Photos
+python3 organiser.py drive-photos --open
+```
+
+It does two things, clearly labelled, and nothing else:
+
+1. **Open in browser** — opens Google Photos
+   (https://photos.google.com) and Google Drive
+   (https://drive.google.com) in your default browser.
+   This is a link, not a download: sign in to Google in
+   the browser, as usual, and you see your cloud photos
+   there. The tool never asks for your Google password
+   and stores no Google account, token or password.
+2. **Link a local folder** — pick the folder on your PC
+   that Google Drive for desktop already syncs your
+   photos into (on Neil's PC that is the Drive sync
+   folder). The path is saved in `~/.file-organiser.json`
+   under `google_drive_photos_folder`, alongside the
+   "last_folder" the GUI already remembers. Clicking the
+   button then opens the Photo gallery straight onto that
+   folder, so your Drive photos appear in the gallery and
+   the Photo viewer just like local photos — thumbnails,
+   hover to enlarge, click for details, compare side by
+   side. If no folder is linked yet, the button opens a
+   window explaining both options instead of failing
+   silently, with buttons to open each site, link a
+   folder, or view the linked photos.
+
+What it does **not** do: it does not download, upload or
+sync anything from Google by itself, it does not log in
+to Google, and it cannot see photos that are only in the
+cloud and not synced to a folder on your PC — for those,
+use the browser links. If the linked folder is later
+moved or deleted, the button says so and asks you to link
+it again. Linking, opening and showing are all read-only
+as far as your files go: nothing is moved, renamed or
+deleted. (One fix that came with it: `save_last_folder`
+used to overwrite `~/.file-organiser.json` with only
+"last_folder", which would have wiped the Drive link;
+it now keeps the other keys in the file.)
+
+**Photo viewer** (item 27 above) is the other new Photos
+button in v1.7.0, and a separate window from Compare
+side-by-side: Compare shows one group and asks which to
+keep, then moves on; the viewer is for previewing — it
+steps through every pair in the folder, in order, with
+"← Previous pair" and "Next pair →" buttons, and the mode
+can be switched at the top of the window without closing
+it.
+
+```bash
+python3 organiser.py viewer ~/Pictures
+python3 organiser.py viewer ~/Pictures --mode browse
+```
+
+`viewer` on the command line lists the pairs the window
+would step through (dry-run, nothing moves). In compare
+mode (the default) the pairs come from `compare`: each
+similar/duplicate group of 3 or more becomes adjacent
+pairs (a,b), (b,c), …; in browse mode every photo in the
+folder is paired with the next one, in name order, and an
+odd photo at the end is shown on its own.
+
+Each side shows a ~480px preview (Pillow thumbnails;
+without Pillow the window still shows the filenames and
+details) plus name, size, date taken/modified and
+dimensions. "Keep left" / "Keep right" keeps that file
+where it is and moves the other to `_similar/` (similar
+or browse pairs) or `_duplicates/` (exact duplicates),
+through the same compare logic — logged for `undo`, tags
+follow the file, nothing is ever deleted. "Skip pair"
+leaves both where they are. A pair whose file was already
+moved away by an earlier Keep is skipped automatically,
+in either direction, so a photo is only ever decided once.
+
+Limitations: compare mode follows `compare` exactly — a
+pair can be any exact-duplicate file type, not only
+photos, and the same two photos can appear once as a
+similar pair and again as a duplicate pair. HEIC photos
+need Pillow (or a system HEIC codec) to show a thumbnail;
+without one they are listed with "(no preview)" and can
+still be compared by their details. Browse mode shows one
+folder at a time, top level only, not subfolders. The
+viewer never deletes anything; only Purge does, and only
+inside `_similar/` / `_duplicates/`.
+
+**Optimised and developed in v1.7.0** — same results, less
+work. Nothing below changes what any command does with
+your files; it only makes it faster or more useful:
+
+- **One walk instead of many.** `report`, `health` and
+  `repair` used to walk the same folder five or six times
+  (once for the file list, once for duplicates, once for
+  empty folders, once for large files, once for old
+  installers, once for similar photos). They now walk it
+  once (`scan_files()`) and share the result. On a
+  1,982-file test folder: report 0.76s → 0.69s, health
+  0.52s → 0.43s (the rest is Python starting up).
+- **Duplicates hash less.** Same-size files are first
+  compared on the MD5 of their first 64 KB; only files
+  that match there get a full MD5. A folder of large
+  files that share a size but differ in content no
+  longer gets read in full.
+- **Photo dates and brightness are cached.** EXIF,
+  brightness and dimensions are cached by (path, size,
+  modified date), so `report` + `similar` + `compare` in
+  one run no longer read the same photo three times.
+  A changed file (new size or new date) is never served
+  a stale result. EXIF and JPEG/PNG dimensions now read
+  only the first bytes of a file, not the whole photo.
+- **Empty folders and duplicate folder names are no
+  longer O(n²).** `empty` used to re-walk every folder's
+  whole subtree; `dupfolders` walked every folder
+  separately. Both now use one walk. On a test folder
+  with 121 empty folders, `empty` takes about 0.11s.
+- **`changes` reuses hashes.** A second `changes` run
+  keeps the saved MD5 for any file whose size and
+  modified date are unchanged, instead of re-hashing
+  the whole folder; only changed files are re-hashed.
+- **Bug fixed:** `apply_moves` used to check for an
+  identical copy at the destination *after*
+  `unique_dest()` had already renamed it to `(1)` — so
+  the identical-copy skip could never trigger. It now
+  checks first (size, then MD5), so moving a file onto
+  an identical copy is skipped instead of creating a
+  `(1)` duplicate.
+- **Report has a plain summary line.** `report` now
+  prints `Summary: 14 files, 972 B, 5 photos (2
+  undated), 1 videos, 2 duplicate groups (45 B in extra
+  copies), 3 similar-photo groups (4 files), 0 empty
+  folders` at the top, and the same line is in the JSON
+  export as `summary`.
+- **Health shows each folder's share.** The biggest
+  folders now list their share of the total size
+  (e.g. `1.7%`), so one folder taking 80% of a drive
+  stands out. `large` now also breaks large files down
+  by file type.
+- **Long paths suggest a fix.** `longpaths` now prints
+  a suggested shorter name, and a suggested shorter
+  path when the folders are the long part (folder names
+  trimmed, never below 8 characters). It still never
+  renames anything.
+- **Duplicate folders show overlap.** `dupfolders` now
+  lists filenames that appear in every folder with that
+  name, and says when every folder has the same file
+  count and total size (worth a hash-check before any
+  merge). Still read-only.
+- **Wrong dates use Takeout dates.** `dates` now takes
+  a photo's date from its Takeout JSON sidecar first,
+  then EXIF / filename, and also flags a modified date
+  that is in the future (over a day ahead). Fixable
+  files are still fixed from the photo's own date, with
+  `--restore` putting the old dates back.
+- **Similar bursts are split by size.** A burst of
+  photos taken within 2 seconds used to produce no
+  group at all if any two differed in size by over 20%.
+  It is now split into size clusters, so the close-sized
+  pair in a burst is still found.
+- **Tags repair is faster.** Repairing stale tag paths
+  now builds one filename index in a single walk,
+  instead of one search per stale entry.
+- **Content search skips faster.** It checks the whole
+  file's text once before lower-casing it line by line.
+
+Deliberately left alone: the GUI (restyle, viewer,
+gallery and Drive Photos were being built by other
+work at the same time), the schedule commands, and
+`sync_bridge.py` — none of them had a slow path worth
+changing, and `health` still does not read SMART or run
+`sfc` / DISM / `chkdsk` itself, on purpose.
+
+## New in v1.6.0
+
+The GUI (`gui.py`) has a new section, **"Advanced — fixer &
+useful tools"**, below "Check the PC". Every new button has
+the same short plain-English description underneath it as
+the v1.5.0 buttons, from the same `BUTTON_DESCRIPTIONS`
+table, and the window is a little taller (880×980, was
+880×800) so the new section fits.
+
+| Button | What it says underneath |
+|---|---|
+| Repair guide | Fix what Health check found, step by step. Nothing runs unseen. |
+| Zero-byte files | Find files with nothing in them, and move them aside. |
+| Long paths | Find names too long for Windows, or with banned characters. |
+| Wrong dates | Find photos with a wrong date, and fix it from the photo. |
+| Duplicate folders | Find folders with the same name in different places. |
+| Backup manifest | Save a list of every file, size and fingerprint. |
+| Windows repair commands | Copy the exact Windows repair commands to run yourself. |
+
+**Repair guide** (`repair`) is the fixer to go with the
+health checker. It shows the health result for each drive,
+then the safe fixes it can do — empty folders to remove,
+broken shortcuts to move, old installers to move to the
+archive folder — and the Windows system repairs, with the
+exact command, what it does and what it needs (Admin,
+10-30 minutes, maybe a restart). Preview first; pressing
+Apply in the GUI asks for confirmation, then does only the
+safe fixes. No Windows system repair is ever run by the
+tool, in the background, on a timer, or without Neil
+pressing Apply after seeing the preview.
+
+**Windows repair commands** opens a window with one box per
+repair: SMART / drive health (CrystalDiskInfo), System files
+(`sfc /scannow`), Windows image (`DISM /Online
+/Cleanup-Image /RestoreHealth`), Drive errors (`chkdsk C:
+/f`), Memory (`mdsched`), and Drivers / Windows Update
+(Settings > Windows Update). Each box has a Copy button
+that copies the exact command to the clipboard, and a
+warning at the top that these need Admin rights and can
+take 10-30 minutes. Nothing is run from that window.
+
+**Zero-byte files** (`zerobyte`) lists 0-byte files; Apply
+moves them to `_zero-byte/`, never deletes them, and the
+move is logged for `undo`. **Long paths** (`longpaths`)
+and **Duplicate folders** (`dupfolders`) are read-only
+checks — they list problems and never rename, move or
+merge anything. **Wrong dates** (`dates`) lists files with
+a wrong-looking date; Apply sets the modified date of the
+fixable ones to their taken date and saves the old dates
+to `.organiser-date-fixes.json`, so `dates --restore` can
+put them back. **Backup manifest** (`manifest`) asks where
+to save the manifest (default `organiser-manifest.json`)
+and writes every file's path, size, modified date and MD5.
+
+Nothing else changed: all 25 v1.5.0 buttons are still
+there with the same text and handlers, preview-then-Apply
+still applies, Apply is still disabled until a preview is
+shown, and Purge is still the only thing that ever deletes
+a file.
 
 ## Licence
 
